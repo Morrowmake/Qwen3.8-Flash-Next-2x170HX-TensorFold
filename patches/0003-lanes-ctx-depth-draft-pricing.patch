@@ -1,0 +1,1732 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH] lanes: context-bucketed (concurrency x ctx_bucket)
+ draft-length pricing
+
+Tracks separate draft-length pricing curves by (concurrency, context_bucket)
+so long-context streams do not distort short-context draft depth decisions.
+---
+ zig/src/core/lanes/copy_price.zig     |   4 +-
+ zig/src/core/lanes/ctx_bucket.zig     | 211 ++++++++++++++++
+ zig/src/core/lanes/ctx_depth_test.zig | 342 ++++++++++++++++++++++++++
+ zig/src/core/lanes/depth.zig          | 217 ++++++++--------
+ zig/src/core/lanes/engine.zig         |  24 +-
+ zig/src/core/lanes/hold_price.zig     |  62 +++++
+ zig/src/core/lanes/lone_costs.zig     |   8 +-
+ zig/src/core/lanes/price_log.zig      |   4 +-
+ zig/src/core/lanes/row_cost.zig       |  53 ++--
+ zig/src/core/lanes/shared_drafts.zig  |  23 +-
+ zig/src/core/lanes/shared_price.zig   | 105 ++++++--
+ zig/src/core/lanes/shared_round.zig   |  16 +-
+ zig/src/core/lanes/windows.zig        |  13 +-
+ 13 files changed, 897 insertions(+), 185 deletions(-)
+ create mode 100644 zig/src/core/lanes/ctx_bucket.zig
+ create mode 100644 zig/src/core/lanes/ctx_depth_test.zig
+
+diff --git a/zig/src/core/lanes/copy_price.zig b/zig/src/core/lanes/copy_price.zig
+index 88b59e3571..1120ab63cf 100644
+--- a/zig/src/core/lanes/copy_price.zig
++++ b/zig/src/core/lanes/copy_price.zig
+@@ -50,9 +50,7 @@ fn copies(r: *Rule, who: Who) !*Table {
+ 
+ fn ownCosts(r: *Rule, who: Who) !*Table {
+     _ = try r.rates(who);
+-    const st = &who.state.*.?;
+-    if (st.ms == null) st.ms = .{};
+-    return &st.ms.?;
++    return who.state.*.?.selectMs(who.ctx_bucket);
+ }
+ 
+ fn blend(r: *Rule, table: *Table, drafts: i64, ms: f64) !void {
+diff --git a/zig/src/core/lanes/ctx_bucket.zig b/zig/src/core/lanes/ctx_bucket.zig
+new file mode 100644
+index 0000000000..26175d14c9
+--- /dev/null
++++ b/zig/src/core/lanes/ctx_bucket.zig
+@@ -0,0 +1,211 @@
++//! Deterministic KV-context bucketing so lone and shared pricing adapt to context length identically across TP ranks.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const Table = @import("table.zig").Table;
++
++pub const count: usize = 5;
++
++/// Coarse deterministic KV context bucket: 0 (<2K), 1 (2K..8K), 2 (8K..32K), 3 (32K..128K), 4 (>=128K).
++pub fn of(pos: u64) u8 {
++    if (pos < 2048) return 0;
++    if (pos < 8192) return 1;
++    if (pos < 32768) return 2;
++    if (pos < 131072) return 3;
++    return 4;
++}
++
++/// Deterministic KV position for one stream from cache_len and context length alone, never wall clock.
++pub fn streamPos(s: anytype) u64 {
++    return @max(s.cache_len, @as(u64, @intCast(s.context.items.len)));
++}
++
++pub fn ofStream(s: anytype) u8 {
++    return of(streamPos(s));
++}
++
++pub fn ofStreams(streams: anytype) u8 {
++    if (streams.len == 0) return 0;
++    var sum: u128 = 0;
++    for (streams) |s| sum += streamPos(s);
++    return of(@intCast(sum / streams.len));
++}
++
++pub fn planPos(p: anytype) u64 {
++    return @max(p.position, streamPos(p.stream));
++}
++
++pub fn ofPlans(plans: anytype) u8 {
++    if (plans.len == 0) return 0;
++    var sum: u128 = 0;
++    for (plans) |p| sum += planPos(p);
++    return of(@intCast(sum / plans.len));
++}
++
++pub fn ofWhos(whos: anytype) u8 {
++    if (whos.len == 0) return 0;
++    var sum: u64 = 0;
++    for (whos) |w| sum += w.ctx_bucket;
++    return @intCast(sum / whos.len);
++}
++
++pub fn distance(a: u8, b: u8) u8 {
++    return if (a > b) a - b else b - a;
++}
++
++fn streamDistance(a: u32, b: usize) usize {
++    const x: usize = a;
++    return if (x > b) x - b else b - x;
++}
++
++/// Non-zero context buckets' tables alongside a Rule's existing bucket-0 Table fields.
++pub const ExtraTables = struct {
++    tables: [count - 1]Table = @splat(.{}),
++
++    pub fn deinit(t: *ExtraTables, gpa: Allocator) void {
++        for (&t.tables) |*slot| slot.deinit(gpa);
++    }
++
++    pub fn at(t: *ExtraTables, base: *Table, bucket: u8) *Table {
++        if (bucket == 0 or bucket >= count) return base;
++        return &t.tables[bucket - 1];
++    }
++
++    pub fn nearestGet(t: *const ExtraTables, base: Table, target: u8, drafts: i64) ?f64 {
++        var best: ?f64 = null;
++        var best_dist: u8 = std.math.maxInt(u8);
++        for (0..count) |i| {
++            const b: u8 = @intCast(i);
++            if (b == target) continue;
++            const tab = if (b == 0) base else t.tables[b - 1];
++            const val = tab.get(drafts) orelse continue;
++            const d = distance(b, target);
++            if (d < best_dist) {
++                best_dist = d;
++                best = val;
++            }
++        }
++        return best;
++    }
++};
++
++/// Inactive per-bucket tables for a stream's `State.ms` so `State.ms` always holds the active context bucket.
++pub const StateTables = struct {
++    saved: [count]?Table = @splat(null),
++
++    pub fn deinit(t: *StateTables, gpa: Allocator) void {
++        for (&t.saved) |*slot| if (slot.*) |*tab| tab.deinit(gpa);
++        t.* = .{};
++    }
++
++    pub fn sync(t: *StateTables, active: *?Table, active_bucket: *u8, target: u8) void {
++        const b: u8 = if (target < count) target else @intCast(count - 1);
++        if (active_bucket.* == b) return;
++        const old: u8 = if (active_bucket.* < count) active_bucket.* else 0;
++        t.saved[old] = active.*;
++        active.* = t.saved[b];
++        t.saved[b] = null;
++        active_bucket.* = b;
++    }
++
++    pub fn select(t: *StateTables, active: *?Table, active_bucket: *u8, target: u8) *Table {
++        t.sync(active, active_bucket, target);
++        if (active.* == null) active.* = .{};
++        return &active.*.?;
++    }
++
++    pub fn nearestGet(t: *const StateTables, active: ?Table, active_bucket: u8, target: u8, drafts: i64) ?f64 {
++        var best: ?f64 = null;
++        var best_dist: u8 = std.math.maxInt(u8);
++        for (0..count) |i| {
++            const b: u8 = @intCast(i);
++            if (b == target) continue;
++            const maybe = if (b == active_bucket) active else t.saved[b];
++            const tab = maybe orelse continue;
++            const val = tab.get(drafts) orelse continue;
++            const d = distance(b, target);
++            if (d < best_dist) {
++                best_dist = d;
++                best = val;
++            }
++        }
++        return best;
++    }
++};
++
++/// Unmeasured width estimate in `ctx_bucket >= 1`: nearest bucket if empty, proportional on 1 point, OLS on 2+.
++pub fn estimateCtx(table: Table, fallback_ms: ?f64, family_costs: *const Table, drafts: i64, r: anytype) ?f64 {
++    const forward = family_costs.get(drafts + 1) orelse return null;
++    const modeled = forward + r.draftHeadMs(drafts);
++    var n: usize = 0;
++    var sum_d: f64 = 0;
++    var sum_e: f64 = 0;
++    var single_d: f64 = 0;
++    var single_e: f64 = 0;
++    for (table.slots, 0..) |slot, idx| {
++        const ms = slot orelse continue;
++        const fc = family_costs.get(@intCast(idx + 1)) orelse continue;
++        const df: f64 = @floatFromInt(idx);
++        const ex = ms - fc - r.draftHeadMs(@intCast(idx));
++        if (!std.math.isFinite(ex)) continue;
++        n += 1;
++        sum_d += df;
++        sum_e += ex;
++        single_d = df;
++        single_e = ex;
++    }
++    if (n == 0) return fallback_ms orelse modeled;
++    if (n == 1) {
++        const rows: f64 = @floatFromInt(drafts + 1);
++        const est = if (single_e > 0.0) modeled + rows * (single_e / (single_d + 1.0)) else modeled + single_e;
++        return if (est > 0.0 and std.math.isFinite(est)) est else modeled;
++    }
++    const nf: f64 = @floatFromInt(n);
++    const mean_d = sum_d / nf;
++    const mean_e = sum_e / nf;
++    var var_d: f64 = 0;
++    var cov: f64 = 0;
++    for (table.slots, 0..) |slot, idx| {
++        const ms = slot orelse continue;
++        const fc = family_costs.get(@intCast(idx + 1)) orelse continue;
++        const ex = ms - fc - r.draftHeadMs(@intCast(idx));
++        if (!std.math.isFinite(ex)) continue;
++        const dd = @as(f64, @floatFromInt(idx)) - mean_d;
++        var_d += dd * dd;
++        cov += dd * (ex - mean_e);
++    }
++    const slope = if (var_d > 0.0) cov / var_d else 0.0;
++    const intercept = mean_e - slope * mean_d;
++    const est = modeled + intercept + slope * @as(f64, @floatFromInt(drafts));
++    const floor = 0.25 * modeled;
++    return if (std.math.isFinite(est)) @max(floor, est) else modeled;
++}
++
++/// Nearest overhead entry: exact or closest stream count first, then closest context bucket (first seen on ties).
++pub fn nearestOverhead(comptime T: type, list: []const T, streams: usize, bucket: u8) ?T {
++    if (list.len == 0) return null;
++    var best = list[0];
++    var best_s = streamDistance(best.streams, streams);
++    var best_c = distance(best.ctx_bucket, bucket);
++    for (list[1..]) |o| {
++        const ds = streamDistance(o.streams, streams);
++        const dc = distance(o.ctx_bucket, bucket);
++        if (ds < best_s or (ds == best_s and dc < best_c)) {
++            best = o;
++            best_s = ds;
++            best_c = dc;
++        }
++    }
++    return best;
++}
++
++/// Update or insert an overhead entry keyed by `(streams, ctx_bucket)`.
++pub fn addOverhead(comptime T: type, gpa: Allocator, list: *std.ArrayList(T), streams: u32, bucket: u8, fixed: f64, head: f64) !void {
++    for (list.items) |*o| {
++        if (o.streams == streams and o.ctx_bucket == bucket) {
++            o.ms = o.ms + 0.2 * (fixed - o.ms);
++            o.head = o.head + 0.2 * (head - o.head);
++            return;
++        }
++    }
++    try list.append(gpa, .{ .streams = streams, .ctx_bucket = bucket, .ms = fixed, .head = head });
++}
+diff --git a/zig/src/core/lanes/ctx_depth_test.zig b/zig/src/core/lanes/ctx_depth_test.zig
+new file mode 100644
+index 0000000000..e749412e19
+--- /dev/null
++++ b/zig/src/core/lanes/ctx_depth_test.zig
+@@ -0,0 +1,342 @@
++//! Context-bucketed (concurrency x ctx_bucket) pricing tests for shared and lone draft depth rules.
++const std = @import("std");
++const t = std.testing;
++const a = t.allocator;
++const ctx = @import("ctx_bucket.zig");
++const depth = @import("depth.zig");
++const prices = @import("shared_price.zig");
++const Table = @import("table.zig").Table;
++const Stream = @import("stream.zig").Stream;
++const Engine = @import("engine.zig").Engine;
++const Config = @import("config.zig").Config;
++const win = @import("windows.zig");
++const fake = @import("fake.zig");
++const be = @import("backend.zig");
++
++fn noCopy(_: *anyopaque, _: *const depth.Who) bool {
++    return false;
++}
++
++test "ctx bucket: deterministic mapping across regimes and identical across independent ranks" {
++    try t.expectEqual(@as(u8, 0), ctx.of(0));
++    try t.expectEqual(@as(u8, 0), ctx.of(100));
++    try t.expectEqual(@as(u8, 0), ctx.of(1023));
++    try t.expectEqual(@as(u8, 0), ctx.of(2047));
++    try t.expectEqual(@as(u8, 1), ctx.of(2048));
++    try t.expectEqual(@as(u8, 1), ctx.of(8191));
++    try t.expectEqual(@as(u8, 2), ctx.of(8192));
++    try t.expectEqual(@as(u8, 2), ctx.of(16384));
++    try t.expectEqual(@as(u8, 3), ctx.of(32768));
++    try t.expectEqual(@as(u8, 4), ctx.of(131072));
++    try t.expect(ctx.of(100) != ctx.of(16384));
++
++    const positions = [_]u64{ 100, 16384, 32768, 131072 };
++    var rank0: [4]Stream = undefined;
++    var rank1: [4]Stream = undefined;
++    var made0: usize = 0;
++    var made1: usize = 0;
++    defer for (rank0[0..made0]) |*s| s.deinit(a);
++    defer for (rank1[0..made1]) |*s| s.deinit(a);
++    var ptrs0: [4]*Stream = undefined;
++    var ptrs1: [4]*Stream = undefined;
++    var plans0: [4]win.Plan = undefined;
++    var plans1: [4]win.Plan = undefined;
++    for (positions, 0..) |pos, i| {
++        rank0[i] = try Stream.init(a, .{ .id = "r0", .prompt = &.{ 1, 2, 3 }, .max_new = 64 });
++        made0 += 1;
++        rank0[i].cache_len = pos;
++        rank1[i] = try Stream.init(a, .{ .id = "r1", .prompt = &.{ 1, 2, 3 }, .max_new = 64 });
++        made1 += 1;
++        rank1[i].cache_len = pos;
++        ptrs0[i] = &rank0[i];
++        ptrs1[i] = &rank1[i];
++        plans0[i] = .{ .stream = &rank0[i], .position = pos, .kind = .head };
++        plans1[i] = .{ .stream = &rank1[i], .position = pos, .kind = .head };
++    }
++    const b0 = ctx.ofStreams(&ptrs0);
++    const b1 = ctx.ofStreams(&ptrs1);
++    try t.expectEqual(b0, b1);
++    try t.expectEqual(ctx.ofPlans(&plans0), ctx.ofPlans(&plans1));
++    try t.expectEqual(b0, ctx.ofPlans(&plans0));
++    try t.expectEqual(@as(u8, 3), b0);
++}
++
++test "ctx shared price: short and long buckets stay isolated with fallback and fast re-calibration" {
++    const short_b = ctx.of(100);
++    const long_b = ctx.of(16384);
++    try t.expect(short_b != long_b);
++
++    var p: prices.Prices = .{};
++    defer p.deinit(a);
++    // Warm up and calibrate short context (bucket 0): plain=2, drafted(8 rows)=4 => row=0.5.
++    try p.observeFor(a, 4, short_b, 4, 2, false, true, false);
++    try p.observeFor(a, 4, short_b, 8, 4, false, false, false);
++    const p_short = p.priceFor(4, short_b, false, 0).?;
++    try t.expectApproxEqAbs(@as(f64, 2.0), p_short.plain, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 0.5), p_short.row, 1e-9);
++
++    // Entering long context (bucket 2): clean fallback to nearest calibrated bucket (bucket 0).
++    const fallback = p.priceFor(4, long_b, false, 0).?;
++    try t.expectApproxEqAbs(@as(f64, 2.0), fallback.plain, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 0.5), fallback.row, 1e-9);
++
++    // Round 1 in long bucket: drafted round observes expensive residual (10 + 4 * 8 = 42).
++    try t.expect(!try p.dueFor(a, 4, long_b, false));
++    try p.observeFor(a, 4, long_b, 8, 42, false, false, false);
++
++    // Round 2 in long bucket: fast re-calibration triggers immediately (within 2 rounds, not 64).
++    try t.expect(try p.dueFor(a, 4, long_b, false));
++    try p.probedFor(a, 4, long_b, false);
++    try p.observeFor(a, 4, long_b, 4, 10, false, true, true);
++
++    // Round 3: long bucket is fully converged on its own price while short bucket stays untouched.
++    const p_long = p.priceFor(4, long_b, false, 0).?;
++    try t.expectApproxEqAbs(@as(f64, 10.0), p_long.plain, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 8.0), p_long.row, 1e-9);
++    const p_short_after = p.priceFor(4, short_b, false, 0).?;
++    try t.expectApproxEqAbs(@as(f64, 2.0), p_short_after.plain, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 0.5), p_short_after.row, 1e-9);
++}
++
++test "ctx shared depth: rising long-context slope cuts K while short context keeps K, with flat control" {
++    var table: Table = .{};
++    defer table.deinit(a);
++    for (1..25) |w| try table.put(a, @intCast(w), 20.0);
++
++    const short_b = ctx.of(100);
++    const long_b = ctx.of(16384);
++    const prior = [_]f64{ 0.7, 0.7, 0.7, 0.7 };
++    var bucketed: depth.Rule = .{ .gpa = a, .prior = &prior, .most_drafts = 4, .family_costs = &table, .shared_costs = &table, .mtp_step_ms = 0, .plain_guard = true, .node_probabilities = false, .batch_rows = 24 };
++    defer bucketed.deinit();
++    var flat: depth.Rule = .{ .gpa = a, .prior = &prior, .most_drafts = 4, .family_costs = &table, .shared_costs = &table, .mtp_step_ms = 0, .plain_guard = true, .node_probabilities = false, .batch_rows = 24 };
++    defer flat.deinit();
++
++    // Feed identical observations: short context has cheap rows (0.5 ms), long context has dear rows (12 ms).
++    for (0..8) |_| {
++        try bucketed.observeSharedAt(4, short_b, 4, 22.0, false, 0, true, false);
++        try bucketed.observeSharedAt(4, short_b, 20, 22.0 + 16.0 * 0.5, false, 0, false, false);
++        try bucketed.observeSharedAt(4, long_b, 4, 22.0, false, 0, true, false);
++        try bucketed.observeSharedAt(4, long_b, 20, 22.0 + 16.0 * 12.0, false, 0, false, false);
++
++        // Planted fault control: all observations collapse into bucket 0 (simulating bucketing disabled).
++        try flat.observeSharedAt(4, 0, 4, 22.0, false, 0, true, false);
++        try flat.observeSharedAt(4, 0, 20, 22.0 + 16.0 * 0.5, false, 0, false, false);
++        try flat.observeSharedAt(4, 0, 4, 22.0, false, 0, true, false);
++        try flat.observeSharedAt(4, 0, 20, 22.0 + 16.0 * 12.0, false, 0, false, false);
++    }
++
++    var unused: u8 = 0;
++    const probe: depth.Probe = .{ .ptr = &unused, .copy = noCopy };
++    var states_s: [4]?depth.State = @splat(null);
++    var states_l: [4]?depth.State = @splat(null);
++    var states_f: [4]?depth.State = @splat(null);
++    defer for (&states_s) |*s| if (s.*) |*x| x.deinit(a);
++    defer for (&states_l) |*s| if (s.*) |*x| x.deinit(a);
++    defer for (&states_f) |*s| if (s.*) |*x| x.deinit(a);
++    var whos_s: [4]depth.Who = undefined;
++    var whos_l: [4]depth.Who = undefined;
++    var whos_f: [4]depth.Who = undefined;
++    for (0..4) |i| {
++        whos_s[i] = .{ .state = &states_s[i], .draft_room = 64, .finished = false, .forced = false, .ctx_bucket = short_b };
++        whos_l[i] = .{ .state = &states_l[i], .draft_room = 64, .finished = false, .forced = false, .ctx_bucket = long_b };
++        whos_f[i] = .{ .state = &states_f[i], .draft_room = 64, .finished = false, .forced = false, .ctx_bucket = 0 };
++    }
++    var out_s: [4]i64 = undefined;
++    var out_l: [4]i64 = undefined;
++    var out_f: [4]i64 = undefined;
++    try bucketed.budgetsForAt(&whos_s, probe, false, &out_s, 4, short_b);
++    try bucketed.budgetsForAt(&whos_l, probe, false, &out_l, 4, long_b);
++    try flat.budgetsForAt(&whos_f, probe, false, &out_f, 4, 0);
++
++    // Bucketed: short context picks deep K=4, long context cuts to K=0 (plain wins at 12 ms/row).
++    for (out_s) |k| try t.expectEqual(@as(i64, 4), k);
++    for (out_l) |k| try t.expectEqual(@as(i64, 0), k);
++    // Planted control: unbucketed rule is poisoned by long-context rounds and kills short-context drafting.
++    for (out_f) |k| try t.expectEqual(@as(i64, 0), k);
++    try t.expect(flat.sharedPriceAt(4, 0, false).?.row > 4.0);
++    try t.expectApproxEqAbs(@as(f64, 0.5), bucketed.sharedPriceAt(4, short_b, false).?.row, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 12.0), bucketed.sharedPriceAt(4, long_b, false).?.row, 1e-9);
++}
++
++test "ctx lone depth: rising verify slope shortens K and rising fixed KV cost lengthens K without poisoning bucket 0" {
++    const short_b = ctx.of(100);
++    const mid_b = ctx.of(16384);
++    const deep_b = ctx.of(32768);
++    try t.expect(short_b != mid_b and mid_b != deep_b);
++
++    // Regime A: rising verify slope at 16K cuts K from 4 down to 1 (or 0 under plain_guard).
++    for ([_]bool{ false, true }) |pg| {
++        var fc: Table = .{};
++        defer fc.deinit(a);
++        for (1..6) |w| try fc.put(a, @intCast(w), 10.0 + 1.0 * @as(f64, @floatFromInt(w - 1)));
++        const shared: Table = .{};
++        var rule: depth.Rule = .{ .gpa = a, .prior = &.{ 0.85, 0.85, 0.85, 0.85 }, .most_drafts = 4, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 0.5, .plain_guard = pg, .node_probabilities = false, .batch_rows = 8 };
++        defer rule.deinit();
++        var st: ?depth.State = null;
++        defer if (st) |*s| s.deinit(a);
++        const w_short: depth.Who = .{ .state = &st, .draft_room = 64, .finished = false, .forced = false, .ctx_bucket = short_b };
++        const w_long: depth.Who = .{ .state = &st, .draft_room = 64, .finished = false, .forced = false, .ctx_bucket = mid_b };
++
++        // Short context observes baseline 10 + 1.5*d => picks K=4.
++        for (0..5) |d| try rule.observeCost(@intCast(d), 10.0 + 1.5 * @as(f64, @floatFromInt(d)), false, w_short);
++        try t.expectEqual(@as(i64, 4), try rule.depth(w_short));
++
++        // Long context observes steep verify slope: 10 + 12.0*d (two widths suffice for exact excess line).
++        try rule.observeCost(4, 10.0 + 48.0, false, w_long);
++        try rule.observeCost(1, 10.0 + 12.0, false, w_long);
++        const k_long = try rule.depth(w_long);
++        try t.expect(k_long <= 1);
++        // Short context bucket stays completely uncorrupted and still picks K=4.
++        try t.expectEqual(@as(i64, 4), try rule.depth(w_short));
++
++        // Planted fault control: feeding the same long-context times into bucket 0 corrupts short context.
++        var flat_st: ?depth.State = null;
++        defer if (flat_st) |*s| s.deinit(a);
++        var flat_rule: depth.Rule = .{ .gpa = a, .prior = &.{ 0.85, 0.85, 0.85, 0.85 }, .most_drafts = 4, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 0.5, .plain_guard = pg, .node_probabilities = false, .batch_rows = 8 };
++        defer flat_rule.deinit();
++        const w_flat: depth.Who = .{ .state = &flat_st, .draft_room = 64, .finished = false, .forced = false, .ctx_bucket = 0 };
++        for (0..5) |d| try flat_rule.observeCost(@intCast(d), 10.0 + 1.5 * @as(f64, @floatFromInt(d)), false, w_flat);
++        for (0..12) |_| {
++            try flat_rule.observeCost(4, 10.0 + 48.0, false, w_flat);
++            try flat_rule.observeCost(1, 10.0 + 12.0, false, w_flat);
++        }
++        try t.expect((try flat_rule.depth(w_flat)) < 4);
++    }
++
++    // Regime B: dense model whose fixed KV-read cost jumps +45 ms at 32K amortizes longer K (2 -> 4).
++    for ([_]bool{ false, true }) |pg| {
++        var fc: Table = .{};
++        defer fc.deinit(a);
++        for (1..6) |w| try fc.put(a, @intCast(w), 10.0 + 2.5 * @as(f64, @floatFromInt(w - 1)));
++        const shared: Table = .{};
++        var rule: depth.Rule = .{ .gpa = a, .prior = &.{ 0.75, 0.55, 0.55, 0.55 }, .most_drafts = 4, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 0.5, .plain_guard = pg, .node_probabilities = false, .batch_rows = 8 };
++        defer rule.deinit();
++        var st: ?depth.State = null;
++        defer if (st) |*s| s.deinit(a);
++        const w_short: depth.Who = .{ .state = &st, .draft_room = 64, .finished = false, .forced = false, .ctx_bucket = short_b };
++        const w_deep: depth.Who = .{ .state = &st, .draft_room = 64, .finished = false, .forced = false, .ctx_bucket = deep_b };
++
++        // Short context: 10 + 3.0*d => rates: d=1: 1.75/13=0.1346, d=2: 2.1625/16=0.1352, d=3: 2.389/19=0.1257.
++        for (0..5) |d| try rule.observeCost(@intCast(d), 10.0 + 3.0 * @as(f64, @floatFromInt(d)), false, w_short);
++        const k_short = try rule.depth(w_short);
++        try t.expect(k_short <= 2);
++
++        // At 32K: fixed KV read adds +45 ms (55 + 3.0*d), observed at two widths (d=1 and d=2).
++        try rule.observeCost(1, 55.0 + 3.0, false, w_deep);
++        try rule.observeCost(2, 55.0 + 6.0, false, w_deep);
++        // Predicted d=4 cost is 55 + 12 = 67 ms => 2.514/67 = 0.0375 > d=2 (2.1625/61 = 0.0355): K lengthens!
++        const k_deep = try rule.depth(w_deep);
++        try t.expect(k_deep > k_short);
++        try t.expectEqual(@as(i64, 4), k_deep);
++        // Bucket 0 stays untouched.
++        try t.expectEqual(k_short, try rule.depth(w_short));
++    }
++}
++
++const CtxClock = struct {
++    target: *fake.Fake,
++    long: bool,
++    fn clock(c: *@This()) be.Clock {
++        return .{ .ptr = c, .vtable = &.{ .start = start, .elapsed_ms = elapsed } };
++    }
++    fn start(_: *anyopaque) void {}
++    fn elapsed(ptr: *anyopaque, _: be.Mark) f64 {
++        const c: *@This() = @ptrCast(@alignCast(ptr));
++        const row_ms: f64 = if (c.long) 12.0 else 0.5;
++        return 12.0 + row_ms * @as(f64, @floatFromInt(c.target.last_rows -| 2));
++    }
++};
++
++test "ctx end-to-end engine: long-context batch fast-recalibrates, shifts to plain, and keeps tokens exact" {
++    const long_prompt = try a.alloc(u32, 16384);
++    defer a.free(long_prompt);
++    for (long_prompt, 0..) |*tok, i| tok.* = @intCast((i % 29) + 1);
++
++    var cfg = try Config.init(a, .{ .exact_width = 4, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 1, .draft_prior = &.{0.8}, .window_costs = &.{ .{ .width = 1, .ms = 10 }, .{ .width = 4, .ms = 10 } }, .plain_guard = true, .hidden_rows = true }, 4, 3);
++    defer cfg.deinit(a);
++    var target: fake.Fake = .{ .gpa = a, .head_accepts = 1 };
++    defer target.deinit();
++    var clock: CtxClock = .{ .target = &target, .long = false };
++    var e = Engine.init(a, &cfg, target.backend(), clock.clock());
++    defer e.deinit();
++
++    // Pre-calibrate short context (bucket 0) with cheap row cost 0.5 ms.
++    try e.rule.observeSharedAt(2, 0, 2, 12.0, false, 0, true, false);
++    try e.rule.observeSharedAt(2, 0, 4, 13.0, false, 0, false, false);
++
++    // Run a long-context 2-stream batch (ctx=16384 -> bucket 2) with dear row cost 12 ms.
++    clock.long = true;
++    var streams: [2]Stream = undefined;
++    var made: usize = 0;
++    defer for (streams[0..made]) |*s| s.deinit(a);
++    for (&streams) |*s| {
++        s.* = try Stream.init(a, .{ .id = "long", .prompt = long_prompt, .max_new = 32, .eos = &.{} });
++        made += 1;
++        try e.addStream(s);
++    }
++    var round: usize = 0;
++    var plain_after_converge: usize = 0;
++    while (e.activeCount() > 0) {
++        round += 1;
++        try e.step();
++        if (round >= 5 and e.activeCount() == 2 and target.last_rows == 2) plain_after_converge += 1;
++    }
++    // Fast re-calibration converged in <= 3 rounds and kept plain rounds after that.
++    try t.expect(plain_after_converge >= 10);
++    const p_long = e.rule.sharedPriceAt(2, ctx.of(16384), false).?;
++    try t.expect(p_long.row > 10.0);
++    // Bucket 0 remained completely untouched.
++    const p_short = e.rule.sharedPriceAt(2, 0, false).?;
++    try t.expectApproxEqAbs(@as(f64, 0.5), p_short.row, 1e-9);
++
++    // Verify exact tokens against plain-only oracle.
++    var oracle_target: fake.Fake = .{ .gpa = a, .head_accepts = 1 };
++    defer oracle_target.deinit();
++    var oracle_clock: CtxClock = .{ .target = &oracle_target, .long = true };
++    var oracle = Engine.init(a, &cfg, oracle_target.backend(), oracle_clock.clock());
++    defer oracle.deinit();
++    var ostreams: [2]Stream = undefined;
++    var omade: usize = 0;
++    defer for (ostreams[0..omade]) |*s| s.deinit(a);
++    for (&ostreams) |*s| {
++        s.* = try Stream.init(a, .{ .id = "long", .prompt = long_prompt, .max_new = 32, .eos = &.{}, .drafts = false });
++        omade += 1;
++        try oracle.addStream(s);
++    }
++    while (oracle.activeCount() > 0) try oracle.step();
++    for (&streams, &ostreams) |s, os| try t.expectEqualSlices(u32, os.emitted(), s.emitted());
++}
++
++test "ctx row_cost and block price: learned slopes and fixed blocks stay isolated and fall back to nearest bucket" {
++    const short_b = ctx.of(100);
++    const mid_b = ctx.of(16384);
++    const deep_b = ctx.of(32768);
++
++    // RowCost (learn_rows) keeps distinct slopes per (streams, ctx_bucket) and falls back to nearest bucket.
++    var rc: @import("row_cost.zig").RowCost = .{};
++    defer rc.deinit(a);
++    for ([_]u64{ 4, 6, 9 }) |rows| {
++        for (0..8) |_| {
++            try rc.observeAt(a, 4, short_b, rows, -2.0 * @as(f64, @floatFromInt(rows - 4)), false);
++            try rc.observeAt(a, 4, mid_b, rows, 9.0 * @as(f64, @floatFromInt(rows - 4)), false);
++        }
++    }
++    try t.expectApproxEqAbs(@as(f64, -2.0), rc.extraMsAt(4, short_b, false), 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 9.0), rc.extraMsAt(4, mid_b, false), 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 9.0), rc.extraMsAt(4, deep_b, false), 1e-9);
++
++    // Fixed-block shared prices (DFlash) keep distinct block costs per context bucket and fall back to nearest.
++    var bp: prices.Prices = .{};
++    defer bp.deinit(a);
++    try bp.observeHeadFor(a, 4, short_b, 4, 2.0, 0, false, true, false, true);
++    try bp.observeHeadFor(a, 4, short_b, 12, 14.0, 3.0, false, false, false, true);
++    try bp.observeHeadFor(a, 4, mid_b, 4, 8.0, 0, false, true, false, true);
++    try bp.observeHeadFor(a, 4, mid_b, 12, 55.0, 5.0, false, false, false, true);
++
++    const p0 = bp.blockPriceFor(4, short_b, false, 0, 0, 0).?;
++    const p2 = bp.blockPriceFor(4, mid_b, false, 0, 0, 0).?;
++    const p3 = bp.blockPriceFor(4, deep_b, false, 0, 0, 0).?;
++    try t.expectApproxEqAbs(@as(f64, 14.0), p0.fixed, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 55.0), p2.fixed, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 55.0), p3.fixed, 1e-9);
++}
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 9048dc58e5..44274f7800 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -3,10 +3,11 @@ const std = @import("std");
+ const Allocator = std.mem.Allocator;
+ const Table = @import("table.zig").Table;
+ const alloc = @import("allocate.zig");
++const ctx = @import("ctx_bucket.zig");
+ pub const pricedBatched = alloc.pricedBatched;
+ pub const Constants = @import("depth_constants.zig").Constants;
+ pub const HoldCost = @import("hold_price.zig").HoldCost;
+-const holdMs = @import("hold_price.zig").holdMs;
++const hold_price = @import("hold_price.zig");
+ 
+ /// A stream's acceptance by depth and probe counters (Python `_depth_state[stream]`).
+ pub const State = struct {
+@@ -16,7 +17,9 @@ pub const State = struct {
+     probe: ?i64 = null, // a probe's depth for the next round (a lone window keeps it)
+     plain: ?u64 = null,
+     wait: ?u64 = null,
+-    ms: ?Table = null, // plain_guard: the stream's own round times
++    ms: ?Table = null, // plain_guard: the stream's own round times for the active context bucket
++    ms_bucket: u8 = 0,
++    ms_ctx: ctx.StateTables = .{},
+     copy_ms: ?Table = null, // opt-in copy prices, independent of the head depth rule
+     copy_plain: ?u64 = null,
+     copy_wait: ?u64 = null,
+@@ -26,8 +29,17 @@ pub const State = struct {
+     pub fn deinit(st: *State, gpa: Allocator) void {
+         gpa.free(st.p);
+         if (st.ms) |*t| t.deinit(gpa);
++        st.ms_ctx.deinit(gpa);
+         if (st.copy_ms) |*t| t.deinit(gpa);
+     }
++
++    pub fn selectMs(st: *State, bucket: u8) *Table {
++        return st.ms_ctx.select(&st.ms, &st.ms_bucket, bucket);
++    }
++
++    pub fn syncMs(st: *State, bucket: u8) void {
++        st.ms_ctx.sync(&st.ms, &st.ms_bucket, bucket);
++    }
+ };
+ 
+ /// What the rule reads of a stream when it decides.
+@@ -41,6 +53,7 @@ pub const Who = struct {
+     gain: ?f64 = null, // the drafts its last grant expected to keep (null: none priced)
+     stream: ?*anyopaque = null,
+     sampled: bool = false, // keyed draws: host work a row that a greedy round does not have
++    ctx_bucket: u8 = 0,
+ };
+ 
+ /// Whether a copied continuation is ahead of a stream (the round loop proposes; Python `_copy_proposal`).
+@@ -50,7 +63,7 @@ pub const Probe = struct {
+ };
+ 
+ /// A shared round's time past its forward: `ms` without its head steps, `head` the steps' modeled time.
+-pub const Overhead = struct { streams: u32, ms: f64, head: f64 = 0.0 };
++pub const Overhead = struct { streams: u32, ctx_bucket: u8 = 0, ms: f64, head: f64 = 0.0 };
+ 
+ pub const Rule = struct {
+     pub const copyRows = @import("copy_rule.zig").rows;
+@@ -72,9 +85,11 @@ pub const Rule = struct {
+     batch_rows: u32,
+     batched_heads: bool = false, // one batch drafts every stream of a shared round (steps: the deepest stream's)
+     row_cost: @import("row_cost.zig").RowCost = .{}, // what a row costs past shared_costs here, under k.learn_rows
+-    round_ms: Table = .{}, // a round's wall time by drafts, every stream's: what sampled streams price by
+-    overhead: std.ArrayList(Overhead) = .empty, // a shared round's ms past its forward, by streams (insertion order)
+-    greedy_ms: Table = .{}, // round_ms from greedy rounds alone: what greedy streams price by
++    round_ms: Table = .{}, // a round's wall time by drafts (ctx_bucket 0): what sampled streams price by
++    round_ms_ctx: ctx.ExtraTables = .{},
++    overhead: std.ArrayList(Overhead) = .empty, // a shared round's ms past its forward, by streams and ctx_bucket
++    greedy_ms: Table = .{}, // round_ms from greedy rounds alone (ctx_bucket 0): what greedy streams price by
++    greedy_ms_ctx: ctx.ExtraTables = .{},
+     shared_rounds: u64 = 0,
+     greedy_overhead: std.ArrayList(Overhead) = .empty, // overhead from rounds without a sampled stream
+ 
+@@ -87,8 +102,10 @@ pub const Rule = struct {
+         r.gpa.free(r.hold_order);
+         r.row_cost.deinit(r.gpa);
+         r.round_ms.deinit(r.gpa);
++        r.round_ms_ctx.deinit(r.gpa);
+         r.overhead.deinit(r.gpa);
+         r.greedy_ms.deinit(r.gpa);
++        r.greedy_ms_ctx.deinit(r.gpa);
+         r.greedy_overhead.deinit(r.gpa);
+     }
+ 
+@@ -113,14 +130,12 @@ pub const Rule = struct {
+         }
+     }
+ 
+-    /// Round times by depth: the stream's own under `plain_guard`, else greedy rounds' for a greedy stream.
++    /// Round times by depth and context bucket: stream's own under `plain_guard`, else greedy/sampled tables.
+     fn costs(r: *Rule, who: ?Who) !*Table {
+         const w = who orelse return &r.round_ms;
+-        if (!r.plain_guard) return if (w.sampled) &r.round_ms else &r.greedy_ms;
++        if (!r.plain_guard) return if (w.sampled) r.round_ms_ctx.at(&r.round_ms, w.ctx_bucket) else r.greedy_ms_ctx.at(&r.greedy_ms, w.ctx_bucket);
+         _ = try r.rates(w);
+-        const st = &w.state.*.?;
+-        if (st.ms == null) st.ms = .{};
+-        return &st.ms.?;
++        return w.state.*.?.selectMs(w.ctx_bucket);
+     }
+ 
+     /// A stream's first round carries the prefill-to-decode switch: its time stays out of the costs.
+@@ -128,7 +143,9 @@ pub const Rule = struct {
+         if (drafts < 0 or (drafts == 0 and !r.plain_guard) or initializing) return;
+         const table = try r.costs(who);
+         try r.blend(table, drafts, ms);
+-        if (table == &r.greedy_ms) try r.blend(&r.round_ms, drafts, ms); // a greedy round counts for every stream too
++        if (!r.plain_guard) if (who) |w| if (!w.sampled) {
++            try r.blend(r.round_ms_ctx.at(&r.round_ms, w.ctx_bucket), drafts, ms);
++        };
+     }
+ 
+     fn blend(r: *Rule, table: *Table, drafts: i64, ms: f64) !void {
+@@ -136,7 +153,7 @@ pub const Rule = struct {
+         try table.put(r.gpa, drafts, if (before) |b| b + r.k.cost_rate * (ms - b) else ms);
+     }
+ 
+-    fn draftHeadMs(r: *const Rule, drafts: i64) f64 {
++    pub fn draftHeadMs(r: *const Rule, drafts: i64) f64 {
+         const steps: f64 = if (r.k.fixed_draft_block) @floatFromInt(if (drafts > 0) r.most_drafts else 0) else @floatFromInt(drafts);
+         return r.mtp_step_ms * steps;
+     }
+@@ -145,6 +162,13 @@ pub const Rule = struct {
+     pub fn roundCost(r: *Rule, drafts: i64, who: ?Who) !?f64 {
+         const table = try r.costs(who);
+         if (table.get(drafts)) |v| return v;
++        if (who) |w| if (w.ctx_bucket > 0) {
++            const fallback = if (r.plain_guard) blk: {
++                const st = &w.state.*.?;
++                break :blk st.ms_ctx.nearestGet(st.ms, st.ms_bucket, w.ctx_bucket, drafts);
++            } else if (w.sampled) r.round_ms_ctx.nearestGet(r.round_ms, w.ctx_bucket, drafts) else r.greedy_ms_ctx.nearestGet(r.greedy_ms, w.ctx_bucket, drafts);
++            return ctx.estimateCtx(table.*, fallback, r.family_costs, drafts, r);
++        };
+         const forward = r.family_costs.get(drafts + 1) orelse return null;
+         var modeled = forward + r.draftHeadMs(drafts);
+         if (r.plain_guard) {
+@@ -289,79 +313,29 @@ pub const Rule = struct {
+ 
+     /// Granted holds kept, most expected drafts a row first, while they raise the next round's expected tokens a ms.
+     pub fn payHolds(r: *Rule, whos: []const Who, sampled: bool, out: []i64) !void {
+-        return r.payHoldsFor(whos, sampled, out, whos.len);
++        return r.payHoldsForAt(whos, sampled, out, whos.len, ctx.ofWhos(whos));
+     }
+ 
+     pub fn payHoldsFor(r: *Rule, whos: []const Who, sampled: bool, out: []i64, total_streams: usize) !void {
+-        if (whos.len > r.batch_rows) return error.BadHoldStreamCount;
+-        if (r.hold_order.len == 0) r.hold_order = try r.gpa.alloc(usize, r.batch_rows);
+-        const order = r.hold_order[0..whos.len];
+-        var m: usize = 0;
+-        var probes: usize = 0; // a probe after a grant of none keeps its hold: it measures the stream again
+-        var deepest: i64 = 0;
+-        for (whos, out, 0..) |w, d, i| {
+-            if (d <= 0) continue;
+-            if (w.granted == @as(?u32, 0)) {
+-                probes += 1;
+-                deepest = @max(deepest, d);
+-            } else {
+-                order[m] = i;
+-                m += 1;
+-            }
+-        }
+-        if (m == 0) return;
+-        const Ctx = struct {
+-            r: *Rule,
+-            whos: []const Who,
+-            fn less(c: @This(), x: usize, y: usize) bool {
+-                const gx = c.r.gainOf(c.whos[x]) catch 0;
+-                const gy = c.r.gainOf(c.whos[y]) catch 0;
+-                return gx * rowsOf(c.whos[y]) > gy * rowsOf(c.whos[x]) or (gx * rowsOf(c.whos[y]) == gy * rowsOf(c.whos[x]) and x < y);
+-            }
+-        };
+-        std.mem.sort(usize, order[0..m], Ctx{ .r = r, .whos = whos }, Ctx.less);
+-        const paired = r.sharedPrice(total_streams, sampled);
+-        const streams = if (paired != null) total_streams else whos.len;
+-        const fixed = if (paired) |p| p.fixed else r.fixedMs(streams, sampled);
+-        var rows: f64 = @floatFromInt(streams);
+-        var tokens = rows;
+-        const plain = r.shared_costs.get(@intCast(streams)) orelse return;
+-        const probe_ms = if (probes > 0) holdMs(r.k.hold_costs, probes, deepest) else 0;
+-        var best = tokens / (plain + (if (paired) |p| p.plain else fixed) + probe_ms);
+-        var keep: usize = 0;
+-        for (order[0..m], 1..) |i, k| {
+-            rows += rowsOf(whos[i]);
+-            tokens += try r.gainOf(whos[i]);
+-            deepest = @max(deepest, out[i]);
+-            const verify = r.shared_costs.get(@intFromFloat(@ceil(rows))) orelse break;
+-            const extra = (if (paired) |p| p.row else r.row_cost.extraMs(streams, sampled)) * (rows - @as(f64, @floatFromInt(streams)));
+-            const now = tokens / (verify + (if (extra < 0) @max(extra, plain - verify) else extra) + fixed + holdMs(r.k.hold_costs, k + probes, deepest));
+-            if (now > best) {
+-                best = now;
+-                keep = k;
+-            }
+-        }
+-        for (order[keep..m]) |i| out[i] = 0;
+-    }
+-
+-    /// The drafts a granted stream's next round is expected to keep: its last grant's, or its first draft's rate.
+-    fn gainOf(r: *Rule, w: Who) !f64 {
+-        if (w.gain) |g| if (w.granted != null) return g;
+-        return (try r.rates(w))[0];
++        return r.payHoldsForAt(whos, sampled, out, total_streams, ctx.ofWhos(whos));
+     }
+ 
+-    fn rowsOf(w: Who) f64 {
+-        return @floatFromInt(@max(1, w.granted orelse 1));
++    pub fn payHoldsForAt(r: *Rule, whos: []const Who, sampled: bool, out: []i64, total_streams: usize, bucket: u8) !void {
++        return hold_price.payHolds(r, whos, sampled, out, total_streams, bucket);
+     }
+ 
+     /// Head drafts for the streams of a shared round, sized by allocation over their chain chances.
+     pub fn budgets(r: *Rule, whos: []Who, probe: Probe, sampled: bool, out: []i64) !void {
+-        return r.budgetsFor(whos, probe, sampled, out, whos.len);
++        return r.budgetsForAt(whos, probe, sampled, out, whos.len, ctx.ofWhos(whos));
+     }
+ 
+     /// Non-head streams still contribute their plain rows to a shared round's width and exact-count price.
+     pub fn budgetsFor(r: *Rule, whos: []Who, probe: Probe, sampled: bool, out: []i64, total_streams: usize) !void {
+-        const paired = r.sharedPrice(total_streams, sampled);
++        return r.budgetsForAt(whos, probe, sampled, out, total_streams, ctx.ofWhos(whos));
++    }
++
++    pub fn budgetsForAt(r: *Rule, whos: []Who, probe: Probe, sampled: bool, out: []i64, total_streams: usize, bucket: u8) !void {
++        const paired = r.sharedPriceAt(total_streams, bucket, sampled);
+         const streams = if (paired != null) total_streams else whos.len;
+         // drafts lose here: none asked, no head pass
+         if (r.plain_streams > 0 and whos.len >= r.plain_streams) return @memset(out, 0);
+@@ -376,7 +350,7 @@ pub const Rule = struct {
+                 o.* = if (r.granted_depth) inner else try r.headDepth(w, @min(inner, @as(i64, w.granted orelse r.most_drafts) + r.k.draft_slack), probe);
+             }
+             if (r.granted_depth) capPass(out, r.batch_rows);
+-            if (r.granted_depth and r.k.hold_costs.len > 0) try r.payHoldsFor(whos, sampled, out, total_streams);
++            if (r.granted_depth and r.k.hold_costs.len > 0) try r.payHoldsForAt(whos, sampled, out, total_streams, bucket);
+             return;
+         }
+         const most = try r.gpa.alloc(i64, whos.len);
+@@ -394,13 +368,13 @@ pub const Rule = struct {
+         const ones = try r.gpa.alloc(u32, streams);
+         defer r.gpa.free(ones);
+         @memset(ones, 1);
+-        const head: alloc.HeadCost = .{ .step_ms = r.sharedStepMs(), .batched = r.batched_heads, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = r.row_cost.leastRows(whos.len, sampled) };
++        const head: alloc.HeadCost = .{ .step_ms = r.sharedStepMs(), .batched = r.batched_heads, .row_ms = r.row_cost.extraMsAt(whos.len, bucket, sampled), .least_rows = r.row_cost.leastRowsAt(whos.len, bucket, sampled) };
+         const all_counts = if (paired) |p|
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, if (r.k.fixed_draft_block) p.plain else p.fixed, r.row_cost.capRows(streams, sampled, @max(streams, r.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (r.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (r.k.fixed_draft_block) 0 else r.sharedStepMs(), .extra_step_ms = if (r.k.fixed_draft_block) 0 else r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .row_ms = p.row, .least_rows = r.row_cost.leastRows(streams, sampled) })
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, if (r.k.fixed_draft_block) p.plain else p.fixed, r.row_cost.capRowsAt(streams, bucket, sampled, @max(streams, r.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (r.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (r.k.fixed_draft_block) 0 else r.sharedStepMs(), .extra_step_ms = if (r.k.fixed_draft_block) 0 else r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .row_ms = p.row, .least_rows = r.row_cost.leastRowsAt(streams, bucket, sampled) })
+         else if (r.draft_step_ms != 0)
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.overheadMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), .{ .step_ms = r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .free_first = true, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = head.least_rows })
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.overheadMsAt(whos.len, bucket, sampled), r.row_cost.capRowsAt(whos.len, bucket, sampled, @max(whos.len, r.batch_rows)), .{ .step_ms = r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .free_first = true, .row_ms = r.row_cost.extraMsAt(whos.len, bucket, sampled), .least_rows = head.least_rows })
+         else
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), head);
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMsAt(whos.len, bucket, sampled), r.row_cost.capRowsAt(whos.len, bucket, sampled, @max(whos.len, r.batch_rows)), head);
+         defer r.gpa.free(all_counts);
+         const counts = all_counts[0..whos.len];
+         if (streams == whos.len) r.probeShared(whos, most, counts);
+@@ -439,13 +413,17 @@ pub const Rule = struct {
+ 
+     /// A plain measurement changes only the zero-draft option, never the existing drafted curve.
+     pub fn sharedPrice(r: *const Rule, streams: usize, sampled: bool) ?@import("shared_price.zig").Price {
++        return r.sharedPriceAt(streams, 0, sampled);
++    }
++
++    pub fn sharedPriceAt(r: *const Rule, streams: usize, bucket: u8, sampled: bool) ?@import("shared_price.zig").Price {
+         if (streams < 2 or !r.plain_guard or r.confidence_floor != null) return null;
+-        const head = if (r.nearest(streams, sampled)) |o| o.head else 0;
+-        const row = r.row_cost.extraMs(streams, sampled);
++        const head = if (r.nearestAt(streams, bucket, sampled)) |o| o.head else 0;
++        const row = r.row_cost.extraMsAt(streams, bucket, sampled);
+         var price = (if (r.k.fixed_draft_block)
+-            r.shared_price.blockPrice(streams, sampled, r.fixedMs(streams, sampled), head, row)
++            r.shared_price.blockPriceFor(streams, bucket, sampled, r.fixedMsAt(streams, bucket, sampled), head, row)
+         else
+-            r.shared_price.price(streams, sampled, row)) orelse return null;
++            r.shared_price.priceFor(streams, bucket, sampled, row)) orelse return null;
+         if (r.k.learn_rows) {
+             price.fixed = price.plain;
+             price.row = row;
+@@ -456,47 +434,61 @@ pub const Rule = struct {
+ 
+     /// Held drafts have already run; every verify option retains the round's same head fixed cost.
+     pub fn verifyPrice(r: *const Rule, streams: usize, sampled: bool) ?@import("shared_price.zig").Price {
+-        var price = r.sharedPrice(streams, sampled) orelse return null;
++        return r.verifyPriceAt(streams, 0, sampled);
++    }
++
++    pub fn verifyPriceAt(r: *const Rule, streams: usize, bucket: u8, sampled: bool) ?@import("shared_price.zig").Price {
++        var price = r.sharedPriceAt(streams, bucket, sampled) orelse return null;
+         const head = price.head;
+         price.plain += head;
+         price.fixed += head;
+         return price;
+     }
+ 
+-    /// Only completed timed shared rounds advance this count/mode's calibration clock.
++    /// Only completed timed shared rounds advance this count/context/mode's calibration clock.
+     pub fn observeShared(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64, plain: bool, calibration: bool) !void {
+-        try r.observeSharedPrice(streams, rows, ms, sampled, head_ms, plain, calibration);
+-        try r.observeOverhead(streams, rows, ms, sampled, head_ms);
++        return r.observeSharedAt(streams, 0, rows, ms, sampled, head_ms, plain, calibration);
++    }
++
++    pub fn observeSharedAt(r: *Rule, streams: u32, bucket: u8, rows: u64, ms: f64, sampled: bool, head_ms: f64, plain: bool, calibration: bool) !void {
++        try r.observeSharedPriceAt(streams, bucket, rows, ms, sampled, head_ms, plain, calibration);
++        try r.observeOverheadAt(streams, bucket, rows, ms, sampled, head_ms);
+     }
+ 
+     /// The independent residual uses the same batching policy as next-draft allocation.
+     pub fn observeSharedPrice(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64, plain: bool, calibration: bool) !void {
++        return r.observeSharedPriceAt(streams, 0, rows, ms, sampled, head_ms, plain, calibration);
++    }
++
++    pub fn observeSharedPriceAt(r: *Rule, streams: u32, bucket: u8, rows: u64, ms: f64, sampled: bool, head_ms: f64, plain: bool, calibration: bool) !void {
+         if (streams > 1 and r.plain_guard and r.confidence_floor == null) {
+             const residual = if (r.shared_costs.get(@intCast(rows))) |forward| ms - forward - head_ms else std.math.nan(f64);
+-            try r.shared_price.observeHead(r.gpa, streams, rows, residual, head_ms, sampled, plain, calibration, r.k.fixed_draft_block);
++            try r.shared_price.observeHeadFor(r.gpa, streams, bucket, rows, residual, head_ms, sampled, plain, calibration, r.k.fixed_draft_block);
+         }
+     }
+ 
+-    /// A shared round's ms beyond its forward at this many streams (the nearest measured count, first seen on ties).
++    /// A shared round's ms beyond its forward at this many streams and context bucket (nearest measured on ties).
+     pub fn overheadMs(r: *const Rule, streams: usize, sampled: bool) f64 {
+-        const o = r.nearest(streams, sampled) orelse return 8.0;
++        return r.overheadMsAt(streams, 0, sampled);
++    }
++
++    pub fn overheadMsAt(r: *const Rule, streams: usize, bucket: u8, sampled: bool) f64 {
++        const o = r.nearestAt(streams, bucket, sampled) orelse return 8.0;
+         return o.ms + o.head;
+     }
+ 
+     /// overheadMs without the head steps the measured rounds drafted.
+     pub fn fixedMs(r: *const Rule, streams: usize, sampled: bool) f64 {
+-        const o = r.nearest(streams, sampled) orelse return 8.0;
++        return r.fixedMsAt(streams, 0, sampled);
++    }
++
++    pub fn fixedMsAt(r: *const Rule, streams: usize, bucket: u8, sampled: bool) f64 {
++        const o = r.nearestAt(streams, bucket, sampled) orelse return 8.0;
+         return o.ms;
+     }
+ 
+-    fn nearest(r: *const Rule, streams: usize, sampled: bool) ?Overhead {
+-        const list = if (sampled) r.overhead.items else r.greedy_overhead.items;
+-        if (list.len == 0) return null;
+-        var best = list[0];
+-        for (list[1..]) |o| {
+-            if (distance(o.streams, streams) < distance(best.streams, streams)) best = o;
+-        }
+-        return best;
++    fn nearestAt(r: *const Rule, streams: usize, bucket: u8, sampled: bool) ?Overhead {
++        return ctx.nearestOverhead(Overhead, if (sampled) r.overhead.items else r.greedy_overhead.items, streams, bucket);
+     }
+ 
+     /// Shared pricing can retain a family policy while lone rounds use a measured head step.
+@@ -521,38 +513,27 @@ pub const Rule = struct {
+ 
+     /// `sampled`: the round drew keyed samples, so it counts for sampled streams' overhead alone; `head_ms` its drafts.
+     pub fn observeOverhead(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64) !void {
++        return r.observeOverheadAt(streams, 0, rows, ms, sampled, head_ms);
++    }
++
++    pub fn observeOverheadAt(r: *Rule, streams: u32, bucket: u8, rows: u64, ms: f64, sampled: bool, head_ms: f64) !void {
+         const forward = r.shared_costs.get(@intCast(rows)) orelse return;
+-        if (r.k.learn_rows) try r.row_cost.observe(r.gpa, streams, rows, ms - forward - head_ms, sampled);
++        if (r.k.learn_rows) try r.row_cost.observeAt(r.gpa, streams, bucket, rows, ms - forward - head_ms, sampled);
+         // rows the table underprices are no fixed cost: called fixed, they would make the next draft look cheaper
+-        const row_ms = r.row_cost.extraMs(streams, sampled);
++        const row_ms = r.row_cost.extraMsAt(streams, bucket, sampled);
+         // no fit yet: a wide round's excess may be its rows, and adding it to the overhead draws the next round wider
+         if (r.k.learn_rows and streams > 1 and row_ms == 0 and rows > streams) return;
+         const paid = alloc.rowTerm(r.shared_costs, true, .{ .row_ms = row_ms }, rows, streams);
+         const extra = if (ms - forward - paid > 0.0) ms - forward - paid else 0.0;
+         const fixed = if (extra - head_ms > 0.0) extra - head_ms else 0.0;
+-        try r.addOverhead(&r.overhead, streams, fixed, extra - fixed);
+-        if (!sampled) try r.addOverhead(&r.greedy_overhead, streams, fixed, extra - fixed);
+-    }
+-
+-    fn addOverhead(r: *Rule, list: *std.ArrayList(Overhead), streams: u32, fixed: f64, head: f64) !void {
+-        for (list.items) |*o| {
+-            if (o.streams == streams) {
+-                o.ms = o.ms + 0.2 * (fixed - o.ms);
+-                o.head = o.head + 0.2 * (head - o.head);
+-                return;
+-            }
+-        }
+-        try list.append(r.gpa, .{ .streams = streams, .ms = fixed, .head = head });
++        try ctx.addOverhead(Overhead, r.gpa, &r.overhead, streams, bucket, fixed, extra - fixed);
++        if (!sampled) try ctx.addOverhead(Overhead, r.gpa, &r.greedy_overhead, streams, bucket, fixed, extra - fixed);
+     }
+ };
+ 
+-fn distance(a: u32, b: usize) usize {
+-    const x: usize = a;
+-    return if (x > b) x - b else b - x;
+-}
+-
+ test {
+     _ = @import("depth_test.zig");
++    _ = @import("ctx_depth_test.zig");
+     _ = @import("shared_price_test.zig");
+     _ = @import("shared_verify_price_test.zig");
+     _ = @import("shared_warm_price_test.zig");
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index cdd10f432d..0e04441108 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const Allocator = std.mem.Allocator;
+ const Config = @import("config.zig").Config;
+ const depth = @import("depth.zig");
++const ctx = @import("ctx_bucket.zig");
+ const accept = @import("accept.zig");
+ const be = @import("backend.zig");
+ const sm = @import("stream.zig");
+@@ -54,12 +55,16 @@ pub const Engine = struct {
+     arena: std.heap.ArenaAllocator, // a round's temporaries
+     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
+     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
++    runtime_opt: bool = true, // TF_RUNTIME_OPT=0 disables batched open drafting
+     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
++        const raw_opt = @import("sys").environment.rawText("TF_RUNTIME_OPT");
++        const opt_on = if (raw_opt) |r| !std.mem.eql(u8, std.mem.trim(u8, r, " \t\r\n"), "0") else true;
+         return .{
+             .gpa = gpa,
+             .cfg = cfg,
+             .backend = backend,
+             .clock = clock,
++            .runtime_opt = opt_on,
+             .arena = std.heap.ArenaAllocator.init(gpa),
+             .rule = .{
+                 .gpa = gpa,
+@@ -112,6 +117,15 @@ pub const Engine = struct {
+     pub const fills = open.fills;
+     pub const fillStream = open.fillStream;
+     pub const fillStreamCommitted = open.fillStreamCommitted;
++    pub const fillStreamCommittedDeferred = open.fillStreamCommittedDeferred;
++    pub const draftOpened = open.draftOpened;
++    pub const fillStreamsCommitted = open.fillStreamsCommitted;
++    pub const FillResult = open.FillResult;
++
++    /// Whether the backend steps several prompts' chunks in one pass (`fillStreamsCommitted`).
++    pub fn fillsTogether(e: *const Engine) bool {
++        return e.backend.vtable.prefill_steps != null and e.backend.vtable.prefill_step != null;
++    }
+     pub const adopt = handover.adopt;
+     pub const detach = handover.detach;
+     pub const discard = handover.discard;
+@@ -205,6 +219,7 @@ pub const Engine = struct {
+         const priced = s.priced;
+         s.priced = null;
+         const a = e.arena.allocator();
++        const round_ctx = ctx.ofStream(s);
+         var plans = [_]Plan{try win.plan(e, s, copied)};
+         if (plans[0].kind == .head and (e.cfg.node_probabilities or e.trim != null or lone_costs.enabled(e, plans[0]))) try win.allocate(e, &plans);
+         try win.constrain(e, &plans[0]);
+@@ -234,7 +249,9 @@ pub const Engine = struct {
+                 const ms = e.clock.elapsedMs(.cost);
+                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
+                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
+-                try e.rule.observeCost(@intCast(rows - 1), ms, first, win.who(s));
++                var observed_who = win.who(s);
++                observed_who.ctx_bucket = round_ctx;
++                try e.rule.observeCost(@intCast(rows - 1), ms, first, observed_who);
+                 lone_costs.observe(s, plan.cost_probe_rows, rows, ms);
+             }
+         }
+@@ -252,7 +269,7 @@ pub const Engine = struct {
+         if (e.cfg.timed and plan.kind == .head) {
+             const ms = e.clock.elapsedMs(.overhead);
+             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
+-            try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
++            try e.rule.observeOverheadAt(1, round_ctx, rows, ms, s.sampling != null, 0.0);
+         }
+         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
+         return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
+@@ -362,7 +379,8 @@ pub const Engine = struct {
+         }
+         const landed = try s.commit(e.gpa, committed.items, committed_rows);
+         const got = committed.items[0..landed];
+-        if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
++        // a finished reply keeps rows its landed tokens came from; the last end token is never fed
++        if (s.finished and got.len < path.len) path = path[0..@max(1, got.len)];
+         const keep = path.len;
+         s.cache_len += keep;
+         s.pending = committed.items[keep - 1];
+diff --git a/zig/src/core/lanes/hold_price.zig b/zig/src/core/lanes/hold_price.zig
+index c3eeb0208a..b9905b4eef 100644
+--- a/zig/src/core/lanes/hold_price.zig
++++ b/zig/src/core/lanes/hold_price.zig
+@@ -61,6 +61,68 @@ fn atDepth(costs: []const HoldCost, streams: u32, depth: i64) f64 {
+     return x.ms + t * (y.ms - x.ms);
+ }
+ 
++fn gainOf(r: anytype, w: anytype) !f64 {
++    if (w.gain) |g| if (w.granted != null) return g;
++    return (try r.rates(w))[0];
++}
++
++fn rowsOf(w: anytype) f64 {
++    return @floatFromInt(@max(1, w.granted orelse 1));
++}
++
++/// Granted holds kept, most expected drafts a row first, while they raise the next round's expected tokens a ms.
++pub fn payHolds(r: anytype, whos: anytype, sampled: bool, out: []i64, total_streams: usize, bucket: u8) !void {
++    if (whos.len > r.batch_rows) return error.BadHoldStreamCount;
++    if (r.hold_order.len == 0) r.hold_order = try r.gpa.alloc(usize, r.batch_rows);
++    const order = r.hold_order[0..whos.len];
++    var m: usize = 0;
++    var probes: usize = 0; // a probe after a grant of none keeps its hold: it measures the stream again
++    var deepest: i64 = 0;
++    for (whos, out, 0..) |w, d, i| {
++        if (d <= 0) continue;
++        if (w.granted == @as(?u32, 0)) {
++            probes += 1;
++            deepest = @max(deepest, d);
++        } else {
++            order[m] = i;
++            m += 1;
++        }
++    }
++    if (m == 0) return;
++    const Ctx = struct {
++        r: @TypeOf(r),
++        whos: @TypeOf(whos),
++        fn less(c: @This(), x: usize, y: usize) bool {
++            const gx = gainOf(c.r, c.whos[x]) catch 0;
++            const gy = gainOf(c.r, c.whos[y]) catch 0;
++            return gx * rowsOf(c.whos[y]) > gy * rowsOf(c.whos[x]) or (gx * rowsOf(c.whos[y]) == gy * rowsOf(c.whos[x]) and x < y);
++        }
++    };
++    std.mem.sort(usize, order[0..m], Ctx{ .r = r, .whos = whos }, Ctx.less);
++    const paired = r.sharedPriceAt(total_streams, bucket, sampled);
++    const streams = if (paired != null) total_streams else whos.len;
++    const fixed = if (paired) |p| p.fixed else r.fixedMsAt(streams, bucket, sampled);
++    var rows: f64 = @floatFromInt(streams);
++    var tokens = rows;
++    const plain = r.shared_costs.get(@intCast(streams)) orelse return;
++    const probe_ms = if (probes > 0) holdMs(r.k.hold_costs, probes, deepest) else 0;
++    var best = tokens / (plain + (if (paired) |p| p.plain else fixed) + probe_ms);
++    var keep: usize = 0;
++    for (order[0..m], 1..) |i, k| {
++        rows += rowsOf(whos[i]);
++        tokens += try gainOf(r, whos[i]);
++        deepest = @max(deepest, out[i]);
++        const verify = r.shared_costs.get(@intFromFloat(@ceil(rows))) orelse break;
++        const extra = (if (paired) |p| p.row else r.row_cost.extraMsAt(streams, bucket, sampled)) * (rows - @as(f64, @floatFromInt(streams)));
++        const now = tokens / (verify + (if (extra < 0) @max(extra, plain - verify) else extra) + fixed + holdMs(r.k.hold_costs, k + probes, deepest));
++        if (now > best) {
++            best = now;
++            keep = k;
++        }
++    }
++    for (order[keep..m]) |i| out[i] = 0;
++}
++
+ test "hold prices retain measured kernel transitions and use the adjacent depth segment" {
+     const t = [_]HoldCost{
+         .{ .streams = 8, .depth = 4, .ms = 18 },
+diff --git a/zig/src/core/lanes/lone_costs.zig b/zig/src/core/lanes/lone_costs.zig
+index fd370bf294..945d66c779 100644
+--- a/zig/src/core/lanes/lone_costs.zig
++++ b/zig/src/core/lanes/lone_costs.zig
+@@ -1,6 +1,7 @@
+ //! Price a lone window from its own complete rounds, retaining startup tile steps between measured widths.
+ const std = @import("std");
+ const Table = @import("table.zig").Table;
++const ctx = @import("ctx_bucket.zig");
+ 
+ fn usable(ms: ?f64) bool {
+     const x = ms orelse return false;
+@@ -41,7 +42,9 @@ pub fn estimate(startup: Table, samples: Table, rows: usize, overhead: f64) ?f64
+ /// Arena-owned complete-round prices; callers must pass zero additional overhead to the allocator.
+ pub fn prices(e: anytype, p: anytype) !Table {
+     var out: Table = .{};
+-    const overhead = e.rule.overheadMs(1, p.stream.sampling != null);
++    const bucket = ctx.ofStream(p.stream);
++    if (p.stream.depth) |*st| st.syncMs(bucket);
++    const overhead = e.rule.overheadMsAt(1, bucket, p.stream.sampling != null);
+     const samples = observed(p.stream);
+     for (1..p.count() + 2) |rows| {
+         if (estimate(e.cfg.shared_costs, samples, rows, overhead)) |ms|
+@@ -129,6 +132,7 @@ pub fn seed(gpa: std.mem.Allocator, kept: ?Kept, s: anytype) !void {
+         own.deinit(gpa);
+     }
+     state.ms = .{ .slots = try gpa.dupe(?f64, k.ms.slots) };
++    state.ms_bucket = ctx.ofStream(s);
+     for (&s.cost_probes, k.probes) |*cd, old| cd.* = .{ .after = s.rounds + @min(carry_most, old.after -| k.rounds), .spacing = @min(carry_most, old.spacing), .retry = old.retry };
+     s.cost_probe_after = s.rounds + @min(carry_most, k.after -| k.rounds);
+     s.cost_probe_spacing = @min(carry_most, k.spacing);
+@@ -151,8 +155,10 @@ pub fn keepCopies(gpa: std.mem.Allocator, kept: *?Kept, s: anytype, own_plain: b
+ pub fn seedCopies(gpa: std.mem.Allocator, kept: ?Kept, s: anytype) !void {
+     const k = kept orelse return;
+     const state = if (s.depth) |*d| d else return;
++    const had_ms = state.ms != null and !state.ms.?.empty();
+     try fill(gpa, &state.copy_ms, k.copy_ms);
+     try fill(gpa, &state.ms, k.ms);
++    if (!had_ms and state.ms != null and !state.ms.?.empty()) state.ms_bucket = ctx.ofStream(s);
+     // the landing rate a copy's rows are priced by, a source's only while the stream has seen none of its own copies
+     for (&s.copied_landed, &s.copied_broke, k.copied_landed, k.copied_broke) |*landed, *broke, was, broken| {
+         if (landed.* >= 0 or was < 0) continue;
+diff --git a/zig/src/core/lanes/price_log.zig b/zig/src/core/lanes/price_log.zig
+index 17b9249bf4..fb75b56275 100644
+--- a/zig/src/core/lanes/price_log.zig
++++ b/zig/src/core/lanes/price_log.zig
+@@ -14,7 +14,7 @@ pub fn enabled(e: anytype) !bool {
+ }
+ 
+ /// A timed round as the plain rule observes it: `ms` its time less extra draft steps, `head_ms` its priced head steps.
+-pub const Round = struct { trial: bool, sampled: bool, ms: f64, head_ms: f64, heads: []const usize, depths: []const i64 };
++pub const Round = struct { trial: bool, sampled: bool, ctx_bucket: u8 = 0, ms: f64, head_ms: f64, heads: []const usize, depths: []const i64 };
+ 
+ pub fn round(e: anytype, plans: anytype, windows: anytype, r: Round) !void {
+     try emit(e.gpa, line, .{ &e.rule, plans, windows, r });
+@@ -44,7 +44,7 @@ pub fn line(w: *Writer, rule: anytype, plans: anytype, windows: anytype, r: Roun
+     for (windows) |x| rows += x.rows();
+     try w.print("shared price: round streams={d} sampled={d} trial={d} rows={d} ms={d:.3} head={d:.3} forward=", .{ plans.len, @intFromBool(r.sampled), @intFromBool(r.trial), rows, r.ms, r.head_ms });
+     if (rule.shared_costs.get(@intCast(rows))) |v| try w.print("{d:.3}", .{v}) else try w.writeByte('-');
+-    if (rule.sharedPrice(plans.len, r.sampled)) |p| try w.print(" plain={d:.3} row={d:.3}", .{ p.plain, p.row }) else try w.writeAll(" plain=- row=-");
++    if (rule.sharedPriceAt(plans.len, r.ctx_bucket, r.sampled)) |p| try w.print(" plain={d:.3} row={d:.3}", .{ p.plain, p.row }) else try w.writeAll(" plain=- row=-");
+     try w.writeAll(" drafts=");
+     for (windows, 0..) |x, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", x.rows() - 1 });
+     try w.writeAll(" depths=");
+diff --git a/zig/src/core/lanes/row_cost.zig b/zig/src/core/lanes/row_cost.zig
+index 77e1a6ba9a..ed361e7625 100644
+--- a/zig/src/core/lanes/row_cost.zig
++++ b/zig/src/core/lanes/row_cost.zig
+@@ -1,6 +1,7 @@
+ //! What a shared round's rows cost past the cost table on this machine, learned from the rounds it ran.
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
++const ctx = @import("ctx_bucket.zig");
+ 
+ const most_rows = 64;
+ const rate = 0.1; // weight of the newest round at a width
+@@ -14,9 +15,10 @@ const least_ms = 0.5; // a row's excess below this is the table's own noise
+ const spread = [_]u64{ 0, 2, 4 }; // rows past the streams' own a round measures while there is no fit
+ const most_ms = 25.0; // a row's excess past this is noise
+ 
+-/// The rounds at one stream count: ms past the table, by total rows.
++/// The rounds at one stream count and context bucket: ms past the table, by total rows.
+ const Widths = struct {
+     streams: u32,
++    ctx_bucket: u8 = 0,
+     ms: [most_rows + 1]f64 = @splat(0),
+     rounds: [most_rows + 1]u32 = @splat(0),
+     last: [most_rows + 1]u64 = @splat(0), // the clock when this width last ran
+@@ -68,17 +70,17 @@ const Widths = struct {
+     }
+ };
+ 
+-/// One fit's rounds, by stream count.
++/// One fit's rounds, by stream count and context bucket.
+ const Fit = struct {
+     widths: std.ArrayList(Widths) = .empty,
+     clock: u64 = 0,
+ 
+-    fn observe(f: *Fit, gpa: Allocator, streams: u32, rows: u64, ms: f64) !void {
++    fn observe(f: *Fit, gpa: Allocator, streams: u32, bucket: u8, rows: u64, ms: f64) !void {
+         f.clock += 1;
+         const w = for (f.widths.items) |*x| {
+-            if (x.streams == streams) break x;
++            if (x.streams == streams and x.ctx_bucket == bucket) break x;
+         } else blk: {
+-            try f.widths.append(gpa, .{ .streams = streams });
++            try f.widths.append(gpa, .{ .streams = streams, .ctx_bucket = bucket });
+             break :blk &f.widths.items[f.widths.items.len - 1];
+         };
+         const at: usize = @intCast(rows);
+@@ -91,10 +93,10 @@ const Fit = struct {
+         w.ms[at] += weight * (ms - w.ms[at]);
+     }
+ 
+-    /// While a stream count has no fit and has not measured every width of `spread`: the rows this round may take.
+-    fn cap(f: *const Fit, streams: usize) ?u64 {
++    /// While a stream count and context bucket have no fit and missed `spread`: the rows this round may take.
++    fn cap(f: *const Fit, streams: usize, bucket: u8) ?u64 {
+         const w = for (f.widths.items) |*x| {
+-            if (x.streams == streams) break x;
++            if (x.streams == streams and x.ctx_bucket == bucket) break x;
+         } else return streams; // nothing measured here yet: start from the plain width
+         if (w.slope(f.clock) != null) return null;
+         var measured = true;
+@@ -103,16 +105,19 @@ const Fit = struct {
+         return streams + spread[@intCast((f.clock / enough) % spread.len)];
+     }
+ 
+-    /// The fit at the nearest stream count that has one.
+-    fn extra(f: *const Fit, streams: usize) f64 {
++    /// The fit at the nearest stream count, then nearest context bucket, that has one.
++    fn extra(f: *const Fit, streams: usize, bucket: u8) f64 {
+         var best: ?f64 = null;
+         var gap: usize = std.math.maxInt(usize);
++        var ctx_gap: u8 = std.math.maxInt(u8);
+         for (f.widths.items) |*w| {
+             const d = if (w.streams > streams) w.streams - streams else streams - w.streams;
+-            if (d >= gap) continue;
++            const dc = ctx.distance(w.ctx_bucket, bucket);
++            if (d > gap or (d == gap and dc >= ctx_gap)) continue;
+             const s = w.slope(f.clock) orelse continue;
+             best = s;
+             gap = d;
++            ctx_gap = dc;
+         }
+         const ms = best orelse return 0;
+         return if (@abs(ms) < least_ms) 0 else std.math.clamp(ms, -most_ms, most_ms);
+@@ -130,28 +135,44 @@ pub const RowCost = struct {
+ 
+     /// A shared round of `rows` at `streams` took `ms` past the table; a lone stream prices by its own window costs.
+     pub fn observe(c: *RowCost, gpa: Allocator, streams: u32, rows: u64, ms: f64, sampled: bool) !void {
++        return c.observeAt(gpa, streams, 0, rows, ms, sampled);
++    }
++
++    pub fn observeAt(c: *RowCost, gpa: Allocator, streams: u32, bucket: u8, rows: u64, ms: f64, sampled: bool) !void {
+         if (streams < 2 or rows > most_rows) return;
+-        try c.all.observe(gpa, streams, rows, ms);
+-        if (sampled) c.greedy.clock += 1 else try c.greedy.observe(gpa, streams, rows, ms);
++        try c.all.observe(gpa, streams, bucket, rows, ms);
++        if (sampled) c.greedy.clock += 1 else try c.greedy.observe(gpa, streams, bucket, rows, ms);
+     }
+ 
+     /// The most rows a shared round may take: `most`, or a width to measure while learning (no fit forms at one width).
+     pub fn capRows(c: *const RowCost, streams: usize, sampled: bool, most: u64) u64 {
++        return c.capRowsAt(streams, 0, sampled, most);
++    }
++
++    pub fn capRowsAt(c: *const RowCost, streams: usize, bucket: u8, sampled: bool, most: u64) u64 {
+         if (streams < 2 or c.all.clock == 0) return most;
+-        const width = (if (sampled) c.all else c.greedy).cap(streams) orelse return most;
++        const width = (if (sampled) c.all else c.greedy).cap(streams, bucket) orelse return most;
+         return @min(width, most);
+     }
+ 
+     /// While learning, the width capRows measures, reached whatever it costs (0 once a fit or the table holds).
+     pub fn leastRows(c: *const RowCost, streams: usize, sampled: bool) u64 {
++        return c.leastRowsAt(streams, 0, sampled);
++    }
++
++    pub fn leastRowsAt(c: *const RowCost, streams: usize, bucket: u8, sampled: bool) u64 {
+         if (streams < 2 or c.all.clock == 0) return 0;
+-        return (if (sampled) c.all else c.greedy).cap(streams) orelse 0;
++        return (if (sampled) c.all else c.greedy).cap(streams, bucket) orelse 0;
+     }
+ 
+     /// The ms each row costs past the table (below it when rows cost less); nothing while no fit clears its noise.
+     pub fn extraMs(c: *const RowCost, streams: usize, sampled: bool) f64 {
++        return c.extraMsAt(streams, 0, sampled);
++    }
++
++    pub fn extraMsAt(c: *const RowCost, streams: usize, bucket: u8, sampled: bool) f64 {
+         if (streams < 2) return 0;
+-        return if (sampled) c.all.extra(streams) else c.greedy.extra(streams);
++        return if (sampled) c.all.extra(streams, bucket) else c.greedy.extra(streams, bucket);
+     }
+ };
+ 
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+index 2582513acc..8c990ad55f 100644
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -4,6 +4,7 @@ const win = @import("windows.zig");
+ const alloc = @import("allocate.zig");
+ const Engine = @import("engine.zig").Engine;
+ const depth = @import("depth.zig");
++const ctx = @import("ctx_bucket.zig");
+ 
+ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: []i64) !void {
+     const a = e.arena.allocator();
+@@ -13,6 +14,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+     const sampled = win.anySampled(plans);
+     const limits = try costLimits(e, plans, heads, sampled, out);
+     var live: usize = 0;
++    var ctx_sum: u128 = 0;
+     for (plans, fixed, probs, neural, 0..) |p, *fx, *pr, *head, i| {
+         const s = p.stream;
+         fx.* = @intFromBool(!s.finished and !s.paused);
+@@ -20,6 +22,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+         head.* = false;
+         if (s.finished or s.paused) continue;
+         live += 1;
++        ctx_sum += ctx.planPos(p);
+         if (s.force.items.len > 0) {
+             fx.* += if (s.drafts) @as(u32, @intCast(@min(e.cfg.base_width - 1, s.force.items.len))) else 0;
+             continue;
+@@ -58,15 +61,16 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+         @memset(out, 0);
+         return;
+     }
+-    const paired = e.rule.sharedPrice(live, sampled);
++    const bucket = ctx.of(@intCast(ctx_sum / live));
++    const paired = e.rule.sharedPriceAt(live, bucket, sampled);
+     const counts = if (paired) |p|
+-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(live, sampled) })
++        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled) })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(@intCast(live), sampled), e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMs(live, sampled), .least_rows = e.rule.row_cost.leastRows(live, sampled) });
++        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMsAt(@intCast(live), bucket, sampled), e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMsAt(live, bucket, sampled), .least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled) });
+     for (heads, out) |i, *budget| {
+         budget.* = if (neural[i]) counts[i] else 0;
+     }
+-    if (limits) |l| if (e.cfg.granted_depth) try payReserved(e, l.who, probs, heads, sampled, out);
++    if (limits) |l| if (e.cfg.granted_depth) try payReserved(e, l.who, probs, heads, sampled, bucket, out);
+ }
+ 
+ // Copy lookups may advance a proposer's backoff; the reservation loop, not this depth cap, asks it once.
+@@ -86,11 +90,12 @@ fn costLimits(e: *Engine, plans: []const win.Plan, heads: []const usize, sampled
+     const who = try a.alloc(depth.Who, heads.len);
+     for (heads, who) |i, *w| w.* = win.who(plans[i].stream);
+     const probe: depth.Probe = .{ .ptr = e, .copy = noCopy };
++    const bucket = ctx.ofPlans(plans);
+     if (e.cfg.granted_depth) {
+         for (who, out) |*w, *d| d.* = try e.rule.headDepth(w, null, probe); // each stream's grant plus slack, once
+     } else if (e.cfg.plain_guard) {
+-        try e.rule.budgetsFor(who, probe, sampled, out, plans.len);
+-    } else try e.rule.budgets(who, probe, sampled, out);
++        try e.rule.budgetsForAt(who, probe, sampled, out, plans.len, bucket);
++    } else try e.rule.budgetsForAt(who, probe, sampled, out, who.len, bucket);
+     const limits = try a.alloc(u32, plans.len);
+     @memset(limits, e.cfg.most_drafts);
+     for (heads, out) |i, d| limits[i] = @intCast(@max(0, d));
+@@ -98,7 +103,7 @@ fn costLimits(e: *Engine, plans: []const win.Plan, heads: []const usize, sampled
+ }
+ 
+ /// Price only reserved holds; a historical zero-grant probe survives only if it received fresh rows.
+-fn payReserved(e: *Engine, who: []depth.Who, probs: []const []const f64, heads: []const usize, sampled: bool, out: []i64) !void {
++fn payReserved(e: *Engine, who: []depth.Who, probs: []const []const f64, heads: []const usize, sampled: bool, bucket: u8, out: []i64) !void {
+     depth.Rule.capPass(out, e.rule.batch_rows);
+     if (e.rule.k.hold_costs.len == 0) return;
+     for (who, heads, out) |*w, i, d| {
+@@ -111,9 +116,9 @@ fn payReserved(e: *Engine, who: []depth.Who, probs: []const []const f64, heads:
+         w.gain = gain;
+     }
+     if (e.cfg.plain_guard)
+-        try e.rule.payHoldsFor(who, sampled, out, probs.len)
++        try e.rule.payHoldsForAt(who, sampled, out, probs.len, bucket)
+     else
+-        try e.rule.payHolds(who, sampled, out);
++        try e.rule.payHoldsForAt(who, sampled, out, who.len, bucket);
+ }
+ 
+ test "shared draft prices: a short cached tree can grow when allocation returns more rows" {
+diff --git a/zig/src/core/lanes/shared_price.zig b/zig/src/core/lanes/shared_price.zig
+index a60cbc8a63..30c818f82a 100644
+--- a/zig/src/core/lanes/shared_price.zig
++++ b/zig/src/core/lanes/shared_price.zig
+@@ -1,15 +1,18 @@
+-//! Exact-count, exact-mode shared prices: an independent plain option alongside the existing drafted curve.
++//! Exact-count, context-bucketed, exact-mode shared prices: an independent plain option alongside the drafted curve.
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
++const ctx = @import("ctx_bucket.zig");
+ pub const every: u64 = 64;
++pub const re_every: u64 = 2;
+ pub const stale: u64 = 256;
+ const Point = struct { residual: f64, rows: f64, head: f64 = 0, at: u64 };
+ const Bucket = struct {
+     streams: usize,
++    ctx_bucket: u8 = 0,
+     sampled: bool,
+     rounds: u64 = 0,
+     last_probe: u64 = 0,
+-    trials: u64 = 0, // completed all-plain trials, the first of them a warm-up
++    trials: u64 = 0, // completed all-plain trials, the first of them a warm-up when no context bucket is calibrated yet
+     plain: ?Point = null,
+     draft: ?Point = null,
+ };
+@@ -22,38 +25,89 @@ pub const Prices = struct {
+         p.buckets.deinit(a);
+     }
+ 
+-    fn find(p: *const Prices, streams: usize, sampled: bool) ?usize {
+-        for (p.buckets.items, 0..) |b, i| if (b.streams == streams and b.sampled == sampled) return i;
++    fn find(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool) ?usize {
++        for (p.buckets.items, 0..) |b, i| {
++            if (b.streams == streams and b.ctx_bucket == ctx_bucket and b.sampled == sampled) return i;
++        }
+         return null;
+     }
+ 
+-    fn get(p: *Prices, a: Allocator, streams: usize, sampled: bool) !*Bucket {
+-        if (p.find(streams, sampled)) |i| return &p.buckets.items[i];
+-        try p.buckets.append(a, .{ .streams = streams, .sampled = sampled });
++    fn get(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, sampled: bool) !*Bucket {
++        if (p.find(streams, ctx_bucket, sampled)) |i| return &p.buckets.items[i];
++        try p.buckets.append(a, .{ .streams = streams, .ctx_bucket = ctx_bucket, .sampled = sampled });
+         return &p.buckets.items[p.buckets.items.len - 1];
+     }
+ 
+-    /// Missing/stale plain prices earn a trial on round 64, then at least 64 completed rounds apart.
++    fn hasCalibrated(p: *const Prices, streams: usize, sampled: bool) bool {
++        for (p.buckets.items) |b| {
++            if (b.streams == streams and b.sampled == sampled and b.plain != null) return true;
++        }
++        return false;
++    }
++
++    fn nearestCalibrated(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool, block: bool) ?*const Bucket {
++        if (p.find(streams, ctx_bucket, sampled)) |i| {
++            const exact = &p.buckets.items[i];
++            if (exact.plain != null) {
++                if (block) if (exact.draft) |v| if (exact.rounds -| v.at >= stale) return null;
++                return exact;
++            }
++        }
++        var best: ?*const Bucket = null;
++        var best_dist: u8 = std.math.maxInt(u8);
++        for (p.buckets.items) |*b| {
++            if (b.streams != streams or b.sampled != sampled or b.plain == null) continue;
++            if (block) if (b.draft) |v| if (b.rounds -| v.at >= stale) continue;
++            const d = ctx.distance(b.ctx_bucket, ctx_bucket);
++            if (d < best_dist or (d == best_dist and best != null and b.ctx_bucket < best.?.ctx_bucket)) {
++                best_dist = d;
++                best = b;
++            }
++        }
++        return best;
++    }
++
++    /// Missing/stale plain prices earn a trial on round 64 (or fast on a new context bucket after warm-up).
+     pub fn due(p: *Prices, a: Allocator, streams: usize, sampled: bool) !bool {
+-        const b = try p.get(a, streams, sampled);
++        return p.dueFor(a, streams, 0, sampled);
++    }
++
++    pub fn dueFor(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, sampled: bool) !bool {
++        const warm = p.hasCalibrated(streams, sampled);
++        const b = try p.get(a, streams, ctx_bucket, sampled);
+         const next = b.rounds +| 1;
+         const old = if (b.plain) |v| next -| v.at >= stale else true;
+-        return old and next -| b.last_probe >= every;
++        const fast = b.plain == null and b.trials < 2 and warm;
++        const gap = if (fast) re_every else every;
++        return old and next -| b.last_probe >= gap;
+     }
+ 
+     /// Spend the trial's spacing when it is selected, even if its forward width cannot be measured.
+     pub fn probed(p: *Prices, a: Allocator, streams: usize, sampled: bool) !void {
+-        const b = try p.get(a, streams, sampled);
++        return p.probedFor(a, streams, 0, sampled);
++    }
++
++    pub fn probedFor(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, sampled: bool) !void {
++        const b = try p.get(a, streams, ctx_bucket, sampled);
+         b.last_probe = b.rounds +| 1;
+     }
+ 
+     /// No drafting round moves the plain point; a count's first plain trial is a warm-up, each later one replaces it.
+     pub fn observe(p: *Prices, a: Allocator, streams: usize, rows: u64, residual: f64, sampled: bool, plain: bool, calibration: bool) !void {
+-        return p.observeHead(a, streams, rows, residual, 0, sampled, plain, calibration, false);
++        return p.observeHeadFor(a, streams, 0, rows, residual, 0, sampled, plain, calibration, false);
++    }
++
++    pub fn observeFor(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, rows: u64, residual: f64, sampled: bool, plain: bool, calibration: bool) !void {
++        return p.observeHeadFor(a, streams, ctx_bucket, rows, residual, 0, sampled, plain, calibration, false);
+     }
+ 
+     pub fn observeHead(p: *Prices, a: Allocator, streams: usize, rows: u64, residual: f64, head: f64, sampled: bool, plain: bool, calibration: bool, block: bool) !void {
+-        const b = try p.get(a, streams, sampled);
++        return p.observeHeadFor(a, streams, 0, rows, residual, head, sampled, plain, calibration, block);
++    }
++
++    pub fn observeHeadFor(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, rows: u64, residual: f64, head: f64, sampled: bool, plain: bool, calibration: bool, block: bool) !void {
++        const warm = p.hasCalibrated(streams, sampled);
++        const b = try p.get(a, streams, ctx_bucket, sampled);
+         b.rounds +|= 1;
+         if (calibration) b.last_probe = b.rounds;
+         const trial = calibration and plain and rows == streams;
+@@ -61,7 +115,7 @@ pub const Prices = struct {
+         if (!std.math.isFinite(residual)) return;
+         const point: Point = .{ .residual = residual, .rows = @floatFromInt(rows), .head = head, .at = b.rounds };
+         if (trial) {
+-            if (b.trials > 1) b.plain = point;
++            if (b.trials > 1 or warm) b.plain = point;
+         } else if (plain and rows == streams) {
+             blend(&b.plain, point);
+         } else if (rows > streams) {
+@@ -72,18 +126,24 @@ pub const Prices = struct {
+ 
+     /// Until a plain round is measured, leave the existing allocator and its draft ranking in charge.
+     pub fn blockPrice(p: *const Prices, streams: usize, sampled: bool, fixed: f64, head: f64, row: f64) ?Price {
+-        const b = p.buckets.items[p.find(streams, sampled) orelse return null];
+-        const plain = b.plain orelse return null;
++        return p.blockPriceFor(streams, 0, sampled, fixed, head, row);
++    }
++
++    pub fn blockPriceFor(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool, fixed: f64, head: f64, row: f64) ?Price {
++        const b = p.nearestCalibrated(streams, ctx_bucket, sampled, true) orelse return null;
++        const plain = b.plain.?;
+         const draft = b.draft;
+-        // A stale block observation cannot suppress the existing allocator's next positive probe forever.
+-        if (draft) |v| if (b.rounds -| v.at >= stale) return null;
+         return .{ .plain = plain.residual, .fixed = if (draft) |v| v.residual else fixed, .row = row, .head = if (draft) |v| v.head else head };
+     }
+ 
+     /// Copy and chained-head models keep the measured row feedback, with head steps priced separately.
+     pub fn price(p: *const Prices, streams: usize, sampled: bool, row: f64) ?Price {
+-        const b = p.buckets.items[p.find(streams, sampled) orelse return null];
+-        const plain = b.plain orelse return null;
++        return p.priceFor(streams, 0, sampled, row);
++    }
++
++    pub fn priceFor(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool, row: f64) ?Price {
++        const b = p.nearestCalibrated(streams, ctx_bucket, sampled, false) orelse return null;
++        const plain = b.plain.?;
+         var out: Price = .{ .plain = plain.residual, .fixed = plain.residual, .row = row };
+         if (b.draft) |draft| if (draft.rows > plain.rows) {
+             out.row = @max(0, (draft.residual - plain.residual) / (draft.rows - plain.rows));
+@@ -107,7 +167,8 @@ pub fn calibrate(e: anytype, plans: anytype) !bool {
+         e.trim != null or plans.len < 2 or e.cfg.shared_costs.empty()) return false;
+     for (plans) |p| if (p.kind == .forced or p.stream.rounds == 0) return false;
+     const sampled = @import("windows.zig").anySampled(plans);
+-    if (!try e.rule.shared_price.due(e.gpa, plans.len, sampled)) return false;
+-    try e.rule.shared_price.probed(e.gpa, plans.len, sampled);
++    const bucket = ctx.ofPlans(plans);
++    if (!try e.rule.shared_price.dueFor(e.gpa, plans.len, bucket, sampled)) return false;
++    try e.rule.shared_price.probedFor(e.gpa, plans.len, bucket, sampled);
+     return true;
+ }
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index 67c954269f..b6d970765a 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -8,6 +8,7 @@ const LogRow = @import("logprob.zig").Row;
+ const win = @import("windows.zig");
+ const be = @import("backend.zig");
+ const depth = @import("depth.zig");
++const ctx = @import("ctx_bucket.zig");
+ const ev = @import("events.zig");
+ const trail = @import("trail.zig");
+ const price_log = @import("price_log.zig");
+@@ -25,7 +26,8 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+     if (independent) for (entries) |s| {
+         sampled_before = sampled_before or s.sampling != null;
+     };
+-    const measured = independent and e.rule.sharedPrice(entries.len, sampled_before) != null;
++    const ctx_before = ctx.ofStreams(entries);
++    const measured = independent and e.rule.sharedPriceAt(entries.len, ctx_before, sampled_before) != null;
+     if (!measured) e.clock.start();
+     try e.late.flush(e, ask);
+     // An unmeasured plain price retains the original clock boundary.
+@@ -33,6 +35,7 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+     const a = e.arena.allocator();
+     const plans = try a.alloc(Plan, entries.len);
+     for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
++    const round_ctx = ctx.ofPlans(plans);
+     const sampled = win.anySampled(plans);
+     const calibration = independent and try @import("shared_price.zig").calibrate(e, plans);
+     if (calibration) {
+@@ -64,14 +67,15 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+     const whos = try a.alloc(depth.Who, heads.items.len);
+     for (whos, heads.items) |*w, i| w.* = win.who(plans[i].stream);
+     const budgets = try a.alloc(i64, heads.items.len);
++    const next_ctx = ctx.ofPlans(plans);
+     if (calibration)
+         @memset(budgets, 0)
+     else if (e.cfg.allocate_shared_drafts)
+         try @import("shared_drafts.zig").budgets(e, plans, heads.items, budgets)
+     else if (independent)
+-        try e.rule.budgetsFor(whos, win.probe(e), sampled, budgets, plans.len)
++        try e.rule.budgetsForAt(whos, win.probe(e), sampled, budgets, plans.len, next_ctx)
+     else
+-        try e.rule.budgets(whos, win.probe(e), sampled, budgets);
++        try e.rule.budgetsForAt(whos, win.probe(e), sampled, budgets, whos.len, next_ctx);
+     const ids = try a.alloc(ev.Value, heads.items.len);
+     for (ids, heads.items) |*id, i| id.* = str(plans[i].stream.id);
+     try trail.event(e, &.{ f("ev", str("budgets")), f("streams", .{ .list = ids }), f("depths", .{ .i64s = budgets }) });
+@@ -100,13 +104,13 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
+         // the log covers both grant paths; only the plain guard's price observes them
+         const head_ms = e.rule.pricedHeadMs(budgets);
+-        if (try price_log.enabled(e)) try price_log.round(e, plans, windows, .{ .trial = calibration, .sampled = sampled, .ms = ms, .head_ms = head_ms, .heads = heads.items, .depths = budgets });
++        if (try price_log.enabled(e)) try price_log.round(e, plans, windows, .{ .trial = calibration, .sampled = sampled, .ctx_bucket = round_ctx, .ms = ms, .head_ms = head_ms, .heads = heads.items, .depths = budgets });
+         if (independent) {
+             var plain = total == plans.len;
+             for (budgets) |d| plain = plain and d == 0;
+-            try e.rule.observeSharedPrice(@intCast(plans.len), total, ms, sampled, head_ms, plain, calibration);
++            try e.rule.observeSharedPriceAt(@intCast(plans.len), round_ctx, total, ms, sampled, head_ms, plain, calibration);
+         }
+-        try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets));
++        try e.rule.observeOverheadAt(@intCast(plans.len), round_ctx, total, ms, sampled, e.rule.headMs(budgets));
+     }
+     if (e.backend.round_observer != null) e.backend.observed(paths);
+ }
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index f0d2322c1e..de4475a2b1 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -7,6 +7,7 @@ const lone_copy = @import("lone_copy.zig");
+ const alloc = @import("allocate.zig");
+ const be = @import("backend.zig");
+ const depth = @import("depth.zig");
++const ctx = @import("ctx_bucket.zig");
+ const trim = @import("trim.zig");
+ const fill = @import("fill.zig");
+ const shape = @import("shape.zig");
+@@ -243,7 +244,7 @@ pub fn probe(e: *Engine) depth.Probe {
+ }
+ 
+ pub fn who(s: *Stream) depth.Who {
+-    return .{ .state = &s.depth, .draft_room = s.draftRoom(), .finished = s.finished, .forced = s.force.items.len > 0, .granted = s.granted, .grant_short = s.grant_short, .gain = s.grant_gain, .stream = s, .sampled = s.sampling != null };
++    return .{ .state = &s.depth, .draft_room = s.draftRoom(), .finished = s.finished, .forced = s.force.items.len > 0, .granted = s.granted, .grant_short = s.grant_short, .gain = s.grant_gain, .stream = s, .sampled = s.sampling != null, .ctx_bucket = ctx.ofStream(s) };
+ }
+ 
+ /// cfg.plain_streams: a shared round this wide drafts none, its copies included (each window its pending row).
+@@ -311,12 +312,14 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     }
+     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+     const costs = if (explicit) &untimed else if (live) &own else &e.cfg.shared_costs;
+-    const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+-    const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, anySampled(plans));
++    const bucket = ctx.ofPlans(plans);
++    const sampled = anySampled(plans);
++    const overhead = if (explicit or live) 0 else e.rule.overheadMsAt(plans.len, bucket, sampled);
++    const paired = if (explicit or live) null else e.rule.verifyPriceAt(plans.len, bucket, sampled);
+     const counts = if (paired) |p|
+-        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
++        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRowsAt(plans.len, bucket, sampled, @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRowsAt(plans.len, bucket, sampled) })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
++        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRowsAt(plans.len, bucket, sampled, @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMsAt(plans.len, bucket, sampled), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRowsAt(plans.len, bucket, sampled) });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;

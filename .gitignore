@@ -1,0 +1,5 @@
+.env
+.run/
+.build/
+models/
+.DS_Store

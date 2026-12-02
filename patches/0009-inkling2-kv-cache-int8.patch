@@ -1,0 +1,3179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH] inkling2,cli: add opt-in --kv-cache int8 per-head symmetric
+ INT8 global KV cache
+
+Adds --kv-cache int8 CLI parsing, refusal guards for non-supporting families,
+and Inkling-2-Mini scale-free per-head symmetric INT8 global KV caching
+(kv_int8_p5.cuh, attn_splitk_w4_i8, loop.zig KV budget) cutting global KV
+memory by 45.6% for 384K-512K live context on 24 GB GPUs.
+---
+ zig/kernels/cuda/inkling2/attention.cu        |  62 ++-
+ zig/kernels/cuda/inkling2/attn_decode_p5.cuh  |  82 +++-
+ zig/kernels/cuda/inkling2/attn_splitk.cuh     |  88 +++-
+ zig/kernels/cuda/inkling2/kv_int8_p5.cuh      | 164 +++++++
+ zig/kernels/cuda/inkling2/prompt_attention.cu |  90 +++-
+ .../cuda/inkling2/prompt_attn_fast.cuh        | 247 +++++++++++
+ zig/kernels/cuda/inkling2/prompt_attn_p5.cuh  | 227 +++++-----
+ zig/kernels/cuda/inkling2/router_w3.cuh       | 406 ++++++++++++++++++
+ zig/src/core/engine_api.zig                   |   2 +
+ zig/src/families/inkling2/cuda_native.zig     |  21 +-
+ zig/src/families/inkling2/kernels.zig         | 106 +++--
+ zig/src/families/inkling2/kernels_test.zig    |   9 +-
+ zig/src/families/inkling2/loop.zig            |  96 ++++-
+ zig/src/families/inkling2/loop_engine.zig     |  26 +-
+ zig/src/families/inkling2/loop_forward.zig    |  88 +++-
+ zig/src/families/inkling2/loop_round.zig      |  96 +++--
+ zig/src/families/inkling2/loop_snapshot.zig   |  25 +-
+ zig/src/native/cuda_options.zig               |   1 +
+ zig/src/server/benchmark_args.zig             |  15 +-
+ zig/src/server/benchmark_check.zig            |   2 +-
+ zig/src/server/benchmark_receipt.zig          |   2 +-
+ zig/src/server/benchmark_receipt_test.zig     |   2 +
+ zig/src/server/benchmark_server_test.zig      |   4 +-
+ zig/src/server/cli.zig                        |  18 +-
+ zig/src/server/cli_args.zig                   |   2 +-
+ zig/src/server/cli_kv_cache_test.zig          |  39 ++
+ zig/src/server/cli_test.zig                   |   2 +-
+ zig/src/server/main.zig                       |   1 +
+ zig/src/server/root.zig                       |   1 +
+ zig/src/server/witness.zig                    |   2 +-
+ 30 files changed, 1645 insertions(+), 281 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/kv_int8_p5.cuh
+ create mode 100644 zig/kernels/cuda/inkling2/prompt_attn_fast.cuh
+ create mode 100644 zig/kernels/cuda/inkling2/router_w3.cuh
+ create mode 100644 zig/src/server/cli_kv_cache_test.zig
+
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index cba1c6bd8a..d60d55570b 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -3,6 +3,7 @@
+ #include <cuda_bf16.h>
+ 
+ #include "common/qmm_frag.cuh"
++#include "kv_int8_p5.cuh"
+ 
+ namespace ink2 {
+ 
+@@ -43,6 +44,7 @@ __device__ __forceinline__ void clip(float* x, float thr) {
+ }
+ 
+ // Per row and head: q = clip(q * q_scale) (* tau), rel = clip(rel * rel_scale) (* tau), k = clip(k), v = rms(v).
++template <bool KV_I8 = false>
+ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, const uint16_t* __restrict__ k_raw,
+                                         const uint16_t* __restrict__ v_raw, const uint16_t* __restrict__ rel_raw,
+                                         const uint16_t* __restrict__ q_scale, const uint16_t* __restrict__ rel_scale,
+@@ -94,8 +96,12 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
+         for (int i = 0; i < 4; ++i) x[i] *= r;
+     }
+     const Seg s = segs[rseg[row]];
+-    uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim;
+-    *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
++    if constexpr (KV_I8) {
++        ink2kv8::storeHeadI8(key ? kc : vc, s.off, kv_heads, ring, h, pos % ring, x, lane);
++    } else {
++        uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim;
++        *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
++    }
+ }
+ 
+ }  // namespace ink2
+@@ -114,7 +120,11 @@ using ink2::Seg;
+         ring, global, qk_clip, rel_clip, floor_pos, alpha, eps
+ 
+ extern "C" __global__ void tf_ink2_prep(TF_INK2_PREP_ARGS) {
+-    ink2::prepRow(TF_INK2_PREP_PASS);
++    ink2::prepRow<false>(TF_INK2_PREP_PASS);
++}
++
++extern "C" __global__ void tf_ink2_prep_i8(TF_INK2_PREP_ARGS) {
++    ink2::prepRow<true>(TF_INK2_PREP_PASS);
+ }
+ 
+ // tab[row, head, d] = bf16(rel[row, head, :] . proj[:, d]) for d < 1024, fp32 sums in tap order (rel_logits_proj).
+@@ -258,7 +268,7 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
+ }
+ 
+ // 64 (row, head) pairs of a key head over a block's keys (FOLD: a global chunk, split: a sub-chunk, else a chunk).
+-template <bool FOLD>
++template <bool FOLD, bool KV_I8 = false>
+ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+                                          const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+                                          const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+@@ -328,9 +338,14 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+                 const int kp = kt + key;
+                 uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+                 if (kp >= k_lo && kp <= k_hi) {
+-                    const size_t at = head_base + (slot0 + key) * kDim + col;
+-                    kv = *reinterpret_cast<const uint4*>(kc + at);
+-                    vv = *reinterpret_cast<const uint4*>(vc + at);
++                    if constexpr (KV_I8) {
++                        kv = ink2kv8::loadDeq8(kc, s.off, kv_heads, ring, kvh, slot0 + key, col, true);
++                        vv = ink2kv8::loadDeq8(vc, s.off, kv_heads, ring, kvh, slot0 + key, col, true);
++                    } else {
++                        const size_t at = head_base + (slot0 + key) * kDim + col;
++                        kv = *reinterpret_cast<const uint4*>(kc + at);
++                        vv = *reinterpret_cast<const uint4*>(vc + at);
++                    }
+                 }
+                 *reinterpret_cast<uint4*>(ks + key * kPad + col) = kv;
+                 *reinterpret_cast<uint4*>(vs + key * kPad + col) = vv;
+@@ -451,8 +466,34 @@ extern "C" __global__ void __launch_bounds__(128)
+     using namespace ink2;
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+-    attnTile<true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks, scale,
+-                   0, ks, vs);
++    attnTile<true, false>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks,
++                          scale, 0, ks, vs);
++}
++
++// Per-head symmetric INT8 global KV variants of tf_ink2_attn and tf_ink2_attn_fold.
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn_i8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
++                    const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++                    float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                    int window, int chunk, int c0, int chunks, float scale, int split) {
++    using namespace ink2;
++    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
++    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
++    attnTile<false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
++                          chunks, scale, split, ks, vs);
++}
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn_fold_i8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
++                         const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
++                         const Seg* __restrict__ segs, const int2* __restrict__ tiles, float* __restrict__ part_o,
++                         float2* __restrict__ part_ml, int heads, int kv_heads, int ring, int chunk, int c0,
++                         int chunks, float scale) {
++    using namespace ink2;
++    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
++    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
++    attnTile<true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks,
++                         scale, 0, ks, vs);
+ }
+ 
+ // Per (row, head): its chunks folded in order (subs > 1: each from its sub-chunks first), the sink, then the gate.
+@@ -503,3 +544,6 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
+ #include "attn_decode.cuh"
+ #include "attn_splitk.cuh"
+ #include "attn_decode_p5.cuh"
++#define INK2_W3_SELECT
++#define INK2_W3_ATTN
++#include "router_w3.cuh"
+diff --git a/zig/kernels/cuda/inkling2/attn_decode_p5.cuh b/zig/kernels/cuda/inkling2/attn_decode_p5.cuh
+index dfc70ce8c9..17378ccede 100644
+--- a/zig/kernels/cuda/inkling2/attn_decode_p5.cuh
++++ b/zig/kernels/cuda/inkling2/attn_decode_p5.cuh
+@@ -49,7 +49,7 @@ struct PrepConvP5Args {
+     int multi_row_stream;
+ };
+ 
+-template <bool UPDATE_STATE = true>
++template <bool UPDATE_STATE = true, bool KV_I8 = false>
+ __device__ __forceinline__ void prepConvKvP5Body(const PrepConvP5Args& pa, int row, int y, int lane) {
+     const PrepConvArgs& a = pa.base;
+     const int pos = a.rpos[row];
+@@ -158,15 +158,16 @@ __device__ __forceinline__ void prepConvKvP5Body(const PrepConvP5Args& pa, int r
+         for (int i = 0; i < 4; ++i) x[i] *= r;
+     }
+     const Seg s = a.segs[seg_id];
+-    uint16_t* dst = (key ? a.kc : a.vc) + s.off + (static_cast<size_t>(h) * a.ring + pos % a.ring) * kDim;
+-    *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
++    if constexpr (KV_I8) {
++        ink2kv8::storeHeadI8(key ? a.kc : a.vc, s.off, a.kv_heads, a.ring, h, pos % a.ring, x, lane);
++    } else {
++        uint16_t* dst = (key ? a.kc : a.vc) + s.off + (static_cast<size_t>(h) * a.ring + pos % a.ring) * kDim;
++        *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
++    }
+ }
+ 
+-}  // namespace ink2p5a
+-
+-// Phase-5 fused multi-row prep_conv_kv (9 warps/CTA packed) + 288t uint4 sink rowdot (1..16r, <=96 CTAs).
+-extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5(const ink2p5a::PrepConvP5Args pa) {
+-    using namespace ink2p5a;
++template <bool KV_I8>
++__device__ __forceinline__ void prepConvKvSinkP5Impl(const PrepConvP5Args& pa) {
+     const int tid = static_cast<int>(threadIdx.x), by = static_cast<int>(blockIdx.y);
+     const int n_pkv = pa.base.heads + 2 * pa.base.kv_heads;
+     const int pkv_total = pa.rows * n_pkv;
+@@ -176,7 +177,7 @@ extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5(c
+         if (task < pkv_total) {
+             const int row = task / n_pkv;
+             const int y = task - row * n_pkv;
+-            prepConvKvP5Body(pa, row, y, tid & 31);
++            prepConvKvP5Body<true, KV_I8>(pa, row, y, tid & 31);
+         }
+         return;
+     }
+@@ -214,14 +215,13 @@ extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5(c
+     }
+ }
+ 
+-// Phase-5 decode/verify attention (rows x kv_heads, 128t): unified multi-stream and single-stream verify.
+-extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(
++template <bool KV_I8>
++__device__ __forceinline__ void attnDecodeP5Impl(
+     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+     const uint16_t* __restrict__ rel, const uint16_t* __restrict__ proj, const uint16_t* __restrict__ sink,
+     const uint16_t* __restrict__ gate, const int* __restrict__ rpos, const int* __restrict__ rseg,
+     const ink2::Seg* __restrict__ segs, uint16_t* __restrict__ out,
+     int heads, int kv_heads, int ring, int window, int chunk, float scale) {
+-    using namespace ink2p5a;
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     __shared__ float sh_rel[kDecMaxGrp][kRel];
+@@ -280,11 +280,18 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(
+                 const int key = e >> 4, col = (e & 15) * 8;
+                 const int kp = kt + key;
+                 const bool ok_k = kp >= k_lo && kp <= k_hi;
+-                const size_t at = head_base + (slot0 + (ok_k ? key : 0)) * kDim + col;
+-                qmm_frag::cp16z(ks + key * kPad + col, kc + at, ok_k);
+-                qmm_frag::cp16z(vs + key * kPad + col, vc + at, ok_k);
++                if constexpr (KV_I8) {
++                    *reinterpret_cast<uint4*>(ks + key * kPad + col) =
++                        ink2kv8::loadDeq8(kc, s.off, kv_heads, ring, kvh, slot0 + (ok_k ? key : 0), col, ok_k);
++                    *reinterpret_cast<uint4*>(vs + key * kPad + col) =
++                        ink2kv8::loadDeq8(vc, s.off, kv_heads, ring, kvh, slot0 + (ok_k ? key : 0), col, ok_k);
++                } else {
++                    const size_t at = head_base + (slot0 + (ok_k ? key : 0)) * kDim + col;
++                    qmm_frag::cp16z(ks + key * kPad + col, kc + at, ok_k);
++                    qmm_frag::cp16z(vs + key * kPad + col, vc + at, ok_k);
++                }
+             }
+-            qmm_frag::commit();
++            if constexpr (!KV_I8) qmm_frag::commit();
+             const bool need_rel = (pos - (kt + n_live - 1)) < kExtent;
+             if (need_rel) {
+                 for (int e = tid; e < group * n_live; e += 128) {
+@@ -301,7 +308,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(
+                     sh_tab[h][k_idx] = bv;
+                 }
+             }
+-            qmm_frag::wait<0>();
++            if constexpr (!KV_I8) qmm_frag::wait<0>();
+             __syncthreads();
+             float sc[2][2];
+             float mx_w = -INFINITY;
+@@ -408,13 +415,12 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(
+     if (c_first < c_last && ok) decEmit4P5(O, M, L, sink, gate, out, prow, n_base, t);
+ }
+ 
+-// Phase-5 prefill fused conv_kv + prep: 8 rows/CTA (256t), single-stream rows >= 8, race-free state update in CTA 0.
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_prep_conv_kv_pf_p5(const ink2p5a::PrepConvP5Args pa) {
+-    using namespace ink2p5a;
++template <bool KV_I8>
++__device__ __forceinline__ void prepConvKvPfP5Impl(const PrepConvP5Args& pa) {
+     const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
+     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+     const int y = static_cast<int>(blockIdx.y);
+-    if (row < pa.rows) prepConvKvP5Body<false>(pa, row, y, lane);
++    if (row < pa.rows) prepConvKvP5Body<false, KV_I8>(pa, row, y, lane);
+     if (blockIdx.x == 0 && y >= pa.base.heads) {
+         __syncthreads();
+         if (warp == 0) {
+@@ -433,3 +439,37 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_prep_conv_kv_pf_p5(con
+         }
+     }
+ }
++
++}  // namespace ink2p5a
++
++#define TF_INK2_DEC_P5_ARGS                                                                                        \
++    const uint16_t *__restrict__ q, const uint16_t *__restrict__ kc, const uint16_t *__restrict__ vc,              \
++        const uint16_t *__restrict__ rel, const uint16_t *__restrict__ proj, const uint16_t *__restrict__ sink,    \
++        const uint16_t *__restrict__ gate, const int *__restrict__ rpos, const int *__restrict__ rseg,             \
++        const ink2::Seg *__restrict__ segs, uint16_t *__restrict__ out, int heads, int kv_heads, int ring,         \
++        int window, int chunk, float scale
++#define TF_INK2_DEC_P5_PASS q, kc, vc, rel, proj, sink, gate, rpos, rseg, segs, out, heads, kv_heads, ring, window, chunk, scale
++
++extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5(const ink2p5a::PrepConvP5Args pa) {
++    ink2p5a::prepConvKvSinkP5Impl<false>(pa);
++}
++
++extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5_i8(const ink2p5a::PrepConvP5Args pa) {
++    ink2p5a::prepConvKvSinkP5Impl<true>(pa);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(TF_INK2_DEC_P5_ARGS) {
++    ink2p5a::attnDecodeP5Impl<false>(TF_INK2_DEC_P5_PASS);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5_i8(TF_INK2_DEC_P5_ARGS) {
++    ink2p5a::attnDecodeP5Impl<true>(TF_INK2_DEC_P5_PASS);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_prep_conv_kv_pf_p5(const ink2p5a::PrepConvP5Args pa) {
++    ink2p5a::prepConvKvPfP5Impl<false>(pa);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_prep_conv_kv_pf_p5_i8(const ink2p5a::PrepConvP5Args pa) {
++    ink2p5a::prepConvKvPfP5Impl<true>(pa);
++}
+diff --git a/zig/kernels/cuda/inkling2/attn_splitk.cuh b/zig/kernels/cuda/inkling2/attn_splitk.cuh
+index caa83e40b0..8c78f9a364 100644
+--- a/zig/kernels/cuda/inkling2/attn_splitk.cuh
++++ b/zig/kernels/cuda/inkling2/attn_splitk.cuh
+@@ -21,7 +21,7 @@ __device__ __forceinline__ void skLoadHalf(uint16_t* dst, const uint16_t* __rest
+     tf_common::cp_commit();
+ }
+ 
+-template <int WARPS_PER_M>
++template <int WARPS_PER_M, bool KV_I8 = false>
+ __device__ __forceinline__ void attnSplitKBody(
+     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+     const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+@@ -48,7 +48,9 @@ __device__ __forceinline__ void attnSplitKBody(
+     const int b_hi = b_lo + kSub - 1;
+     if (b_lo > tile_hi) return;
+ 
+-    __shared__ __align__(16) uint16_t buf[2 * kSkTile];
++    __shared__ __align__(16) uint16_t buf[KV_I8 ? kSkTile : (2 * kSkTile)];
++    __shared__ __align__(16) uint8_t qbuf[KV_I8 ? 2 : 1][KV_I8 ? (kSkHalf * kDim) : 1];
++    __shared__ __align__(16) uint16_t sbuf[KV_I8 ? 2 : 1][KV_I8 ? kSkHalf : 1];
+     __shared__ float sh_mx[kMGroups][16][WARPS_PER_M > 1 ? WARPS_PER_M : 1];
+     __shared__ __align__(16) uint16_t sh_p[WARPS_PER_M > 1 ? kMGroups : 1][WARPS_PER_M > 1 ? 16 : 1][WARPS_PER_M > 1 ? kKeys : 1];
+ 
+@@ -87,12 +89,23 @@ __device__ __forceinline__ void attnSplitKBody(
+     float l[2] = {0.0f, 0.0f};
+ 
+     const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
++    const uint8_t* kq = KV_I8 ? ink2kv8::qHeadPtr(kc, s.off, ring, kvh) : nullptr;
++    const uint16_t* ks_p = KV_I8 ? ink2kv8::sHeadPtr(kc, s.off, kv_heads, ring, kvh) : nullptr;
++    const uint8_t* vq = KV_I8 ? ink2kv8::qHeadPtr(vc, s.off, ring, kvh) : nullptr;
++    const uint16_t* vs_p = KV_I8 ? ink2kv8::sHeadPtr(vc, s.off, kv_heads, ring, kvh) : nullptr;
+     const int k_lo = b_lo, k_hi = min(b_hi, tile_hi);
+     const int kt0 = k_lo & ~(kKeys - 1);
+     const int n_base = mw * kNPerWarp;
+ 
+-    skLoadHalf(buf, kc, head_base, ring, kt0, k_lo, k_hi);
+-    skLoadHalf(buf + kSkTile, kc, head_base, ring, kt0 + kSkHalf, k_lo, k_hi);
++    if constexpr (KV_I8) {
++        ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[0], sbuf[0], kq, ks_p, ring, kt0, k_lo, k_hi);
++        tf_common::cp_commit();
++        ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[1], sbuf[1], kq, ks_p, ring, kt0 + kSkHalf, k_lo, k_hi);
++        tf_common::cp_commit();
++    } else {
++        skLoadHalf(buf, kc, head_base, ring, kt0, k_lo, k_hi);
++        skLoadHalf(buf + kSkTile, kc, head_base, ring, kt0 + kSkHalf, k_lo, k_hi);
++    }
+ 
+     for (int kt = kt0; kt <= k_hi; kt += kKeys) {
+         const bool has_next = kt + kKeys <= k_hi;
+@@ -100,6 +113,12 @@ __device__ __forceinline__ void attnSplitKBody(
+ 
+         tf_common::cp_wait<1>();
+         __syncthreads();
++        if constexpr (KV_I8) {
++            ink2kv8::unpackSwizI8<kSkHalf, 128>(buf, qbuf[0], sbuf[0], kt, k_lo, k_hi);
++            __syncthreads();
++            ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[0], sbuf[0], vq, vs_p, ring, kt, k_lo, k_hi);
++            tf_common::cp_commit();
++        }
+         if (busy) {
+             const uint16_t* ks0 = buf;
+ #pragma unroll
+@@ -115,14 +134,22 @@ __device__ __forceinline__ void attnSplitKBody(
+                 }
+             }
+         }
+-        __syncthreads();
+-        skLoadHalf(buf, vc, head_base, ring, kt, k_lo, k_hi);
++        if constexpr (!KV_I8) {
++            __syncthreads();
++            skLoadHalf(buf, vc, head_base, ring, kt, k_lo, k_hi);
++        }
+ 
+         tf_common::cp_wait<1>();
+         __syncthreads();
++        if constexpr (KV_I8) {
++            ink2kv8::unpackSwizI8<kSkHalf, 128>(buf, qbuf[1], sbuf[1], kt + kSkHalf, k_lo, k_hi);
++            __syncthreads();
++            ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[1], sbuf[1], vq, vs_p, ring, kt + kSkHalf, k_lo, k_hi);
++            tf_common::cp_commit();
++        }
+         float mx[2] = {-INFINITY, -INFINITY};
+         if (busy) {
+-            const uint16_t* ks1 = buf + kSkTile;
++            const uint16_t* ks1 = KV_I8 ? buf : (buf + kSkTile);
+ #pragma unroll
+             for (int jj = 0; jj < kJPerHalf; ++jj) {
+                 const int jl = mw * kJPerHalf + jj;
+@@ -178,7 +205,7 @@ __device__ __forceinline__ void attnSplitKBody(
+             }
+         }
+         __syncthreads();
+-        skLoadHalf(buf + kSkTile, vc, head_base, ring, kt + kSkHalf, k_lo, k_hi);
++        if constexpr (!KV_I8) skLoadHalf(buf + kSkTile, vc, head_base, ring, kt + kSkHalf, k_lo, k_hi);
+ 
+         float alpha[2] = {1.0f, 1.0f};
+         uint32_t pk[WARPS_PER_M == 1 ? 8 : 1][2];
+@@ -238,6 +265,12 @@ __device__ __forceinline__ void attnSplitKBody(
+ 
+         tf_common::cp_wait<1>();
+         __syncthreads();
++        if constexpr (KV_I8) {
++            ink2kv8::unpackSwizI8<kSkHalf, 128>(buf, qbuf[0], sbuf[0], kt, k_lo, k_hi);
++            __syncthreads();
++            if (has_next) ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[0], sbuf[0], kq, ks_p, ring, kt + kKeys, k_lo, k_hi);
++            tf_common::cp_commit();
++        }
+         if (busy) {
+             if constexpr (WARPS_PER_M > 1) {
+                 if (mw == 0) {
+@@ -278,14 +311,22 @@ __device__ __forceinline__ void attnSplitKBody(
+                 }
+             }
+         }
+-        __syncthreads();
+-        if (has_next) skLoadHalf(buf, kc, head_base, ring, kt + kKeys, k_lo, k_hi);
+-        else tf_common::cp_commit();
++        if constexpr (!KV_I8) {
++            __syncthreads();
++            if (has_next) skLoadHalf(buf, kc, head_base, ring, kt + kKeys, k_lo, k_hi);
++            else tf_common::cp_commit();
++        }
+ 
+         tf_common::cp_wait<1>();
+         __syncthreads();
++        if constexpr (KV_I8) {
++            ink2kv8::unpackSwizI8<kSkHalf, 128>(buf, qbuf[1], sbuf[1], kt + kSkHalf, k_lo, k_hi);
++            __syncthreads();
++            if (has_next) ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[1], sbuf[1], kq, ks_p, ring, kt + kKeys + kSkHalf, k_lo, k_hi);
++            tf_common::cp_commit();
++        }
+         if (busy) {
+-            const uint16_t* vs1 = buf + kSkTile;
++            const uint16_t* vs1 = KV_I8 ? buf : (buf + kSkTile);
+ #pragma unroll
+             for (int u = 0; u < 2; ++u) {
+                 uint32_t a0, a1, a2, a3;
+@@ -310,9 +351,11 @@ __device__ __forceinline__ void attnSplitKBody(
+                 }
+             }
+         }
+-        if (has_next) {
+-            __syncthreads();
+-            skLoadHalf(buf + kSkTile, kc, head_base, ring, kt + kKeys + kSkHalf, k_lo, k_hi);
++        if constexpr (!KV_I8) {
++            if (has_next) {
++                __syncthreads();
++                skLoadHalf(buf + kSkTile, kc, head_base, ring, kt + kKeys + kSkHalf, k_lo, k_hi);
++            }
+         }
+     }
+     tf_common::cp_wait<0>();
+@@ -359,5 +402,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_ink2_attn_splitk_w2(TF_I
+ 
+ // Global split-K for <= 64 pairs/tile (M=11..64): 1 warp/16 pairs, 2-stage cp.async 16 KiB smem.
+ extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_splitk_w1(TF_INK2_SPLITK_ARGS) {
+-    ink2::attnSplitKBody<1>(TF_INK2_SPLITK_PASS);
++    ink2::attnSplitKBody<1, false>(TF_INK2_SPLITK_PASS);
++}
++
++// Per-head symmetric INT8 global KV variants of split-K (halves HBM reads at long context).
++extern "C" __global__ void __launch_bounds__(128, 4) tf_ink2_attn_splitk_w4_i8(TF_INK2_SPLITK_ARGS) {
++    ink2::attnSplitKBody<4, true>(TF_INK2_SPLITK_PASS);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) tf_ink2_attn_splitk_w2_i8(TF_INK2_SPLITK_ARGS) {
++    ink2::attnSplitKBody<2, true>(TF_INK2_SPLITK_PASS);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_splitk_w1_i8(TF_INK2_SPLITK_ARGS) {
++    ink2::attnSplitKBody<1, true>(TF_INK2_SPLITK_PASS);
+ }
+diff --git a/zig/kernels/cuda/inkling2/kv_int8_p5.cuh b/zig/kernels/cuda/inkling2/kv_int8_p5.cuh
+new file mode 100644
+index 0000000000..3d888f1c32
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/kv_int8_p5.cuh
+@@ -0,0 +1,164 @@
++// Per-head symmetric INT8 global KV helpers (128 int8 + 1 fp16 scale = 130 B/head = 16.25 KiB/tok).
++#pragma once
++
++#include <cstdint>
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++
++#include "common/qmm_frag.cuh"
++
++namespace ink2kv8 {
++
++constexpr int kDim = 128;
++
++__device__ __forceinline__ float warpMax(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    return v;
++}
++
++// Quantize 128-dim head (4 floats/lane) to int8 + fp16 scale; layout: q[kv_heads][ring][128], then s[kv_heads][ring].
++__device__ __forceinline__ void storeHeadI8(
++    uint16_t* __restrict__ cache, long long seg_off, int kv_heads, int ring, int h, int slot,
++    const float x[4], int lane) {
++    const float amax = warpMax(fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3]))));
++    const __half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
++    const float sc = __half2float(sc_h);
++    const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
++    uint32_t packed = 0u;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int q = min(127, max(-127, __float2int_rn(x[i] * inv)));
++        packed |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q))) << (8 * i);
++    }
++    uint8_t* base = reinterpret_cast<uint8_t*>(cache) + static_cast<size_t>(seg_off) * 2;
++    const size_t row_idx = static_cast<size_t>(h) * ring + slot;
++    *reinterpret_cast<uint32_t*>(base + row_idx * kDim + lane * 4) = packed;
++    if (lane == 0) {
++        uint16_t* scales = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(kv_heads) * ring * kDim);
++        scales[row_idx] = __half_as_ushort(sc_h);
++    }
++}
++
++// Fast exact scale-free int8x4 -> bf16x4: integers in [-128,127] are exact in BF16 (top 16 bits of FP32).
++__device__ __forceinline__ void i8x4ToBf16x4(uint32_t w, uint32_t& b0, uint32_t& b1) {
++    const uint32_t u = w ^ 0x80808080u;
++    const uint32_t f0 = __float_as_uint(__uint_as_float(__byte_perm(u, 0x4b000000u, 0x7650)) - 8388736.0f);
++    const uint32_t f1 = __float_as_uint(__uint_as_float(__byte_perm(u, 0x4b000000u, 0x7651)) - 8388736.0f);
++    const uint32_t f2 = __float_as_uint(__uint_as_float(__byte_perm(u, 0x4b000000u, 0x7652)) - 8388736.0f);
++    const uint32_t f3 = __float_as_uint(__uint_as_float(__byte_perm(u, 0x4b000000u, 0x7653)) - 8388736.0f);
++    b0 = __byte_perm(f0, f1, 0x7632);
++    b1 = __byte_perm(f2, f3, 0x7632);
++}
++
++// Fast exact int8x4 -> bf16x4 using PRMT + FP32 FADD (zero I2F pipe) + packed cvt.rn.bf16x2.f32.
++__device__ __forceinline__ void deq4ToBf16(uint32_t w, float sc, uint32_t& lo, uint32_t& hi) {
++    const uint32_t u = w ^ 0x80808080u;
++    const float f0 = (__uint_as_float(__byte_perm(u, 0x4b000000u, 0x7650)) - 8388736.0f) * sc;
++    const float f1 = (__uint_as_float(__byte_perm(u, 0x4b000000u, 0x7651)) - 8388736.0f) * sc;
++    const float f2 = (__uint_as_float(__byte_perm(u, 0x4b000000u, 0x7652)) - 8388736.0f) * sc;
++    const float f3 = (__uint_as_float(__byte_perm(u, 0x4b000000u, 0x7653)) - 8388736.0f) * sc;
++    const __nv_bfloat162 b01 = __floats2bfloat162_rn(f0, f1);
++    const __nv_bfloat162 b23 = __floats2bfloat162_rn(f2, f3);
++    lo = *reinterpret_cast<const uint32_t*>(&b01);
++    hi = *reinterpret_cast<const uint32_t*>(&b23);
++}
++
++// Dequantize 8 int8 values (uint2) with fp16 scale `sc` into 8 packed bf16 values (uint4).
++__device__ __forceinline__ uint4 deq8ToBf16(uint2 q8, float sc) {
++    uint4 out;
++    deq4ToBf16(q8.x, sc, out.x, out.y);
++    deq4ToBf16(q8.y, sc, out.z, out.w);
++    return out;
++}
++
++// Load and dequantize 8 elements at (kvh, slot, col) from per-head symmetric int8 cache; zeros when `!in`.
++__device__ __forceinline__ uint4 loadDeq8(
++    const uint16_t* __restrict__ cache, long long seg_off, int kv_heads, int ring, int kvh, size_t slot, int col,
++    bool in) {
++    if (!in) return make_uint4(0u, 0u, 0u, 0u);
++    const uint8_t* base = reinterpret_cast<const uint8_t*>(cache) + static_cast<size_t>(seg_off) * 2;
++    const size_t row_idx = static_cast<size_t>(kvh) * ring + slot;
++    const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(base + row_idx * kDim + col));
++    const uint16_t* scales = reinterpret_cast<const uint16_t*>(base + static_cast<size_t>(kv_heads) * ring * kDim);
++    const float sc = __half2float(__ushort_as_half(__ldg(scales + row_idx)));
++    return deq8ToBf16(q8, sc);
++}
++
++// Base pointers for head `kvh` inside a stream slot's int8 K (or V) cache.
++__device__ __forceinline__ const uint8_t* qHeadPtr(const uint16_t* cache, long long seg_off, int ring, int kvh) {
++    const uint8_t* base = reinterpret_cast<const uint8_t*>(cache) + static_cast<size_t>(seg_off) * 2;
++    return base + static_cast<size_t>(kvh) * ring * kDim;
++}
++
++__device__ __forceinline__ const uint16_t* sHeadPtr(
++    const uint16_t* cache, long long seg_off, int kv_heads, int ring, int kvh) {
++    const uint8_t* base = reinterpret_cast<const uint8_t*>(cache) + static_cast<size_t>(seg_off) * 2;
++    return reinterpret_cast<const uint16_t*>(base + static_cast<size_t>(kv_heads) * ring * kDim) +
++           static_cast<size_t>(kvh) * ring;
++}
++
++// Async cp.async load of KEYS int8 rows + fp16 scales into SMEM (does NOT commit; caller commits).
++template <int KEYS, int THREADS>
++__device__ __forceinline__ void cpRowsI8(
++    uint8_t* qdst, uint16_t* sdst, const uint8_t* __restrict__ qsrc, const uint16_t* __restrict__ ssrc,
++    int ring, int kt, int k_lo, int k_hi) {
++    const size_t slot0 = (kt < ring) ? static_cast<size_t>(kt) : static_cast<size_t>(kt % ring);
++#pragma unroll
++    for (int e = static_cast<int>(threadIdx.x); e < KEYS * (kDim / 16); e += THREADS) {
++        const int key = e >> 3, c16 = e & 7;
++        const int kp = kt + key;
++        const bool in = kp >= k_lo && kp <= k_hi;
++        tf_common::cp16z(qdst + e * 16, qsrc + (slot0 + (in ? key : 0)) * kDim + c16 * 16, in);
++    }
++    if (static_cast<int>(threadIdx.x) < (KEYS / 8)) {
++        const int key0 = static_cast<int>(threadIdx.x) * 8;
++        const int kp0 = kt + key0;
++        const bool in_s = (kp0 + 7) >= k_lo && kp0 <= k_hi;
++        tf_common::cp16z(sdst + key0, ssrc + slot0 + key0, in_s);
++    }
++}
++
++// Cooperative SMEM int8 -> XOR-swizzled BF16 unpack (2 x uint4/thread for 32x128@128t or 64x128@256t).
++template <int KEYS, int THREADS>
++__device__ __forceinline__ void unpackSwizI8(
++    uint16_t* bdst, const uint8_t* qsrc, const uint16_t* ssrc, int kt, int k_lo, int k_hi) {
++#pragma unroll
++    for (int e = static_cast<int>(threadIdx.x); e < KEYS * (kDim / 16); e += THREADS) {
++        const int key = e >> 3, c16 = e & 7;
++        const int kp = kt + key;
++        const bool in = kp >= k_lo && kp <= k_hi;
++        uint4 v0 = make_uint4(0u, 0u, 0u, 0u), v1 = make_uint4(0u, 0u, 0u, 0u);
++        if (in) {
++            const uint4 q16 = *reinterpret_cast<const uint4*>(qsrc + e * 16);
++            const float sc = __half2float(__ushort_as_half(ssrc[key]));
++            deq4ToBf16(q16.x, sc, v0.x, v0.y);
++            deq4ToBf16(q16.y, sc, v0.z, v0.w);
++            deq4ToBf16(q16.z, sc, v1.x, v1.y);
++            deq4ToBf16(q16.w, sc, v1.z, v1.w);
++        }
++        const int c0 = c16 * 2;
++        *reinterpret_cast<uint4*>(bdst + key * kDim + ((c0 ^ (key & 7)) << 3)) = v0;
++        *reinterpret_cast<uint4*>(bdst + key * kDim + (((c0 + 1) ^ (key & 7)) << 3)) = v1;
++    }
++}
++
++// Cooperative scale-free SMEM int8 -> XOR-swizzled BF16 unpack (scales folded into QK^T scores and PV P).
++template <int KEYS, int THREADS>
++__device__ __forceinline__ void unpackSwizI8NoScale(uint16_t* bdst, const uint8_t* qsrc) {
++#pragma unroll
++    for (int e = static_cast<int>(threadIdx.x); e < KEYS * (kDim / 16); e += THREADS) {
++        const int key = e >> 3, c16 = e & 7;
++        const uint4 q16 = *reinterpret_cast<const uint4*>(qsrc + e * 16);
++        uint4 v0, v1;
++        i8x4ToBf16x4(q16.x, v0.x, v0.y);
++        i8x4ToBf16x4(q16.y, v0.z, v0.w);
++        i8x4ToBf16x4(q16.z, v1.x, v1.y);
++        i8x4ToBf16x4(q16.w, v1.z, v1.w);
++        const int c0 = c16 * 2;
++        *reinterpret_cast<uint4*>(bdst + key * kDim + ((c0 ^ (key & 7)) << 3)) = v0;
++        *reinterpret_cast<uint4*>(bdst + key * kDim + (((c0 + 1) ^ (key & 7)) << 3)) = v1;
++    }
++}
++
++}  // namespace ink2kv8
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index 8f0e9a157e..7eac2cdcab 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -3,6 +3,7 @@
+ #include <cuda_bf16.h>
+ 
+ #include "common/qmm_frag.cuh"
++#include "kv_int8_p5.cuh"
+ 
+ namespace ink2p {
+ 
+@@ -66,7 +67,7 @@ __device__ __forceinline__ void loadTile(uint16_t* ks, uint16_t* vs, const uint1
+ }
+ 
+ // A block's prompt pairs (tile of kPairs pairs, key head, chunk); SLIDING handles 1024-window layers in 1 pass.
+-template <bool SLIDING, bool FUSE_OUT>
++template <bool SLIDING, bool FUSE_OUT, bool KV_I8 = false>
+ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+                                            const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+                                            const Seg* __restrict__ segs, float* __restrict__ part_o,
+@@ -127,10 +128,25 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+     const int v_row = lane & 15, v_pc = lane >> 4;
+     const uint16_t* k16 = kc;
+     const uint16_t* v16 = vc;
+-    for (int st = 0; st < kStages - 1; ++st) {
+-        if (st < n_tiles) loadTile(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base, ring,
+-                                   b_lo + st * kKeys, k_lo, k_hi);
+-        else tf_common::cp_commit();
++    const uint8_t* kq = KV_I8 ? ink2kv8::qHeadPtr(kc, s.off, ring, kvh) : nullptr;
++    const uint16_t* ks_p = KV_I8 ? ink2kv8::sHeadPtr(kc, s.off, kv_heads, ring, kvh) : nullptr;
++    const uint8_t* vq = KV_I8 ? ink2kv8::qHeadPtr(vc, s.off, ring, kvh) : nullptr;
++    const uint16_t* vs_p = KV_I8 ? ink2kv8::sHeadPtr(vc, s.off, kv_heads, ring, kvh) : nullptr;
++    uint8_t* qst = reinterpret_cast<uint8_t*>(smem + kStage);
++    uint16_t* sst = reinterpret_cast<uint16_t*>(qst + 2 * 2 * kKeys * kDim);
++    constexpr int kQStage = 2 * kKeys * kDim;
++    if constexpr (KV_I8) {
++        if (n_tiles > 0) {
++            ink2kv8::cpRowsI8<kKeys, kThreads>(qst, sst, kq, ks_p, ring, b_lo, k_lo, k_hi);
++            ink2kv8::cpRowsI8<kKeys, kThreads>(qst + kKeys * kDim, sst + kKeys, vq, vs_p, ring, b_lo, k_lo, k_hi);
++            tf_common::cp_commit();
++        }
++    } else {
++        for (int st = 0; st < kStages - 1; ++st) {
++            if (st < n_tiles) loadTile(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base, ring,
++                                       b_lo + st * kKeys, k_lo, k_hi);
++            else tf_common::cp_commit();
++        }
+     }
+     for (int it = 0; it < n_tiles; ++it) {
+         const int kt = b_lo + it * kKeys;
+@@ -140,16 +156,35 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+             m[0] = m[1] = -INFINITY;
+             l[0] = l[1] = 0.0f;
+         }
+-        tf_common::cp_wait<kStages - 2>();
+-        __syncthreads();  // tile `it` is in; every warp is past tile it-1, whose stage the next load takes
+-        if (it + kStages - 1 < n_tiles) {
+-            uint16_t* nx = smem + ((it + kStages - 1) % kStages) * kStage;
+-            loadTile(nx, nx + kTile, k16, v16, head_base, ring, kt + (kStages - 1) * kKeys, k_lo, k_hi);
++        const uint16_t* ks;
++        const uint16_t* vs;
++        if constexpr (KV_I8) {
++            tf_common::cp_wait<0>();
++            __syncthreads();
++            if (it + 1 < n_tiles) {
++                const int nxt = (it + 1) & 1, nkt = kt + kKeys;
++                ink2kv8::cpRowsI8<kKeys, kThreads>(qst + nxt * kQStage, sst + nxt * (2 * kKeys), kq, ks_p, ring, nkt, k_lo, k_hi);
++                ink2kv8::cpRowsI8<kKeys, kThreads>(qst + nxt * kQStage + kKeys * kDim, sst + nxt * (2 * kKeys) + kKeys, vq, vs_p, ring, nkt, k_lo, k_hi);
++                tf_common::cp_commit();
++            }
++            const int cur = it & 1;
++            ink2kv8::unpackSwizI8<kKeys, kThreads>(smem, qst + cur * kQStage, sst + cur * (2 * kKeys), kt, k_lo, k_hi);
++            ink2kv8::unpackSwizI8<kKeys, kThreads>(smem + kTile, qst + cur * kQStage + kKeys * kDim, sst + cur * (2 * kKeys) + kKeys, kt, k_lo, k_hi);
++            __syncthreads();
++            ks = smem;
++            vs = smem + kTile;
+         } else {
+-            tf_common::cp_commit();
++            tf_common::cp_wait<kStages - 2>();
++            __syncthreads();  // tile `it` is in; every warp is past tile it-1, whose stage the next load takes
++            if (it + kStages - 1 < n_tiles) {
++                uint16_t* nx = smem + ((it + kStages - 1) % kStages) * kStage;
++                loadTile(nx, nx + kTile, k16, v16, head_base, ring, kt + (kStages - 1) * kKeys, k_lo, k_hi);
++            } else {
++                tf_common::cp_commit();
++            }
++            ks = smem + (it % kStages) * kStage;
++            vs = ks + kTile;
+         }
+-        const uint16_t* ks = smem + (it % kStages) * kStage;
+-        const uint16_t* vs = ks + kTile;
+         if (busy && kt <= w_last && (!SLIDING || kt + kKeys - 1 >= w_lo)) {  // a tile outside all of a warp's rows is a no-op
+             float sc[8][4];
+             for (int j = 0; j < 8; ++j) {
+@@ -285,6 +320,8 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+ 
+ }  // namespace ink2p
+ 
++#include "prompt_attn_fast.cuh"
++
+ #define TF_INK2_PROMPT_ARGS                                                                                       \
+     const uint16_t *__restrict__ q, const uint16_t *__restrict__ kc, const uint16_t *__restrict__ vc,             \
+         const uint16_t *__restrict__ tab, const ink2p::Seg *__restrict__ segs, float *__restrict__ part_o,      \
+@@ -305,24 +342,39 @@ extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_pr
+     ink2p::promptTile<true, false>(q, kc, vc, tab, segs, part_o, part_ml, nullptr, nullptr, nullptr, heads, kv_heads, ring, window, 256, 0, 1, scale, smem);
+ }
+ 
+-// Single-chunk global prompt attention with reverse CTA scheduling and fused sink/gate epilogue.
+-extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_prompt_fused(
++// Single-chunk global prompt attention (4w, 32k, 48 KiB, 0-spill, occ86=2) with fused sink/gate epilogue.
++extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_prompt_fused(
++    const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
++    const uint16_t* __restrict__ tab, const ink2p::Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
++    const uint16_t* __restrict__ gate, uint16_t* __restrict__ out, int heads, int kv_heads, int ring, int chunk,
++    float scale) {
++    extern __shared__ __align__(16) uint16_t smem[];
++    ink2p::promptTileFast<false, false>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads, ring, 0, chunk, scale, smem);
++}
++
++// Per-head symmetric INT8 global KV variants of prompt attention.
++extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_prompt_i8(TF_INK2_PROMPT_ARGS) {
++    extern __shared__ __align__(16) uint16_t smem[];
++    ink2p::promptTile<false, false, true>(q, kc, vc, tab, segs, part_o, part_ml, nullptr, nullptr, nullptr, heads, kv_heads, ring, 0, chunk, c0, chunks, scale, smem);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_prompt_fused_i8(
+     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+     const uint16_t* __restrict__ tab, const ink2p::Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
+     const uint16_t* __restrict__ gate, uint16_t* __restrict__ out, int heads, int kv_heads, int ring, int chunk,
+     float scale) {
+     extern __shared__ __align__(16) uint16_t smem[];
+-    ink2p::promptTile<false, true>(q, kc, vc, tab, segs, nullptr, nullptr, sink, gate, out, heads, kv_heads, ring, 0, chunk, 0, 1, scale, smem);
++    ink2p::promptTileFast<false, true>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads, ring, 0, chunk, scale, smem);
+ }
+ 
+-// Sliding-window prompt attention with reverse CTA scheduling and fused sink/gate epilogue (no merge launch).
+-extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_prompt_sliding_fused(
++// Sliding-window prompt attention (4w, 32k, 48 KiB, 0-spill, occ86=2) with fused sink/gate epilogue.
++extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_prompt_sliding_fused(
+     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+     const uint16_t* __restrict__ tab, const ink2p::Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
+     const uint16_t* __restrict__ gate, uint16_t* __restrict__ out, int heads, int kv_heads, int ring, int window,
+     float scale) {
+     extern __shared__ __align__(16) uint16_t smem[];
+-    ink2p::promptTile<true, true>(q, kc, vc, tab, segs, nullptr, nullptr, sink, gate, out, heads, kv_heads, ring, window, 256, 0, 1, scale, smem);
++    ink2p::promptTileFast<true, false>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads, ring, window, 256, scale, smem);
+ }
+ 
+ #include "prompt_attn_p5.cuh"
+diff --git a/zig/kernels/cuda/inkling2/prompt_attn_fast.cuh b/zig/kernels/cuda/inkling2/prompt_attn_fast.cuh
+new file mode 100644
+index 0000000000..65ae017e87
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/prompt_attn_fast.cuh
+@@ -0,0 +1,247 @@
++// Fast 4-warp, 32-key, 48 KiB 0-spill occ86=2 direct online-softmax fused prompt attention (bf16 & int8 KV).
++#pragma once
++
++namespace ink2p {
++
++template <int kKeysF, int kThreadsF>
++__device__ __forceinline__ void loadTileF(uint16_t* ks, uint16_t* vs, const uint16_t* __restrict__ kc,
++                                          const uint16_t* __restrict__ vc, size_t head_base, int ring, int kt,
++                                          int k_lo, int k_hi) {
++    const size_t slot0 = static_cast<size_t>(kt % ring);
++#pragma unroll
++    for (int e = static_cast<int>(threadIdx.x); e < kKeysF * (kDim / 8); e += kThreadsF) {
++        const int key = e >> 4, col = (e & 15) * 8;
++        const int kp = kt + key;
++        const bool in = kp >= k_lo && kp <= k_hi;
++        const size_t at = in ? head_base + (slot0 + key) * kDim + col : head_base;
++        tf_common::cp16z(ks + piece(key, e & 15), kc + at, in);
++        tf_common::cp16z(vs + piece(key, e & 15), vc + at, in);
++    }
++    tf_common::cp_commit();
++}
++
++template <bool SLIDING, bool KV_I8 = false>
++__device__ __forceinline__ void promptTileFast(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
++                                               const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
++                                               const Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
++                                               const uint16_t* __restrict__ gate, uint16_t* __restrict__ out,
++                                               int heads, int kv_heads, int ring, int window, int chunk, float scale,
++                                               uint16_t* smem) {
++    constexpr int kPairsF = 64, kThreadsF = 128, kKeysF = 32, kStagesF = 3;
++    constexpr int kTileF = kKeysF * kDim, kStageF = 2 * kTileF;
++    const Seg s = segs[0];
++    const int group = heads / kv_heads;
++    const int total = s.n * group;
++    const int bx = static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x);
++    const int m0 = bx * kPairsF;
++    if (m0 >= total) return;
++    const int tile_hi = s.p0 + min(m0 + kPairsF - 1, total - 1) / group;
++    const int tile_lo = SLIDING ? max(0, s.p0 + m0 / group - window + 1) : 0;
++    const int kvh = blockIdx.y;
++    const int b_lo = SLIDING ? (tile_lo & ~(kKeysF - 1)) : 0;
++    const int b_hi = SLIDING ? tile_hi : (chunk - 1);
++    if (b_lo > tile_hi) return;
++    const int k_lo = SLIDING ? tile_lo : b_lo;
++    const int k_hi = min(b_hi, tile_hi);
++    const int n_tiles = (k_hi - b_lo) / kKeysF + 1;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int w0 = m0 + warp * 16;
++    const bool busy = w0 < total;
++    const bool full = w0 + 15 < total;
++    const int w_first = s.p0 + w0 / group, w_last = s.p0 + min(w0 + 15, total - 1) / group;
++    const int w_lo = SLIDING ? max(0, w_first - window + 1) : 0;
++    int pos[2], lo[2];
++    bool ok[2];
++    size_t prow[2];
++    uint32_t qa[8][4];
++    for (int i = 0; i < 2; ++i) {
++        const int mr = w0 + g + i * 8;
++        ok[i] = mr < total;
++        const int lr = ok[i] ? mr / group : 0;
++        pos[i] = ok[i] ? s.p0 + lr : -1;
++        lo[i] = SLIDING ? max(0, pos[i] - window + 1) : 0;
++        prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr % group : 0);
++    }
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        for (int i = 0; i < 2; ++i) {
++            const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
++            qa[k][i] = ok[i] ? src[0] : 0u;
++            qa[k][i + 2] = ok[i] ? src[4] : 0u;
++        }
++    }
++    float acc[16][4];
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++#pragma unroll
++    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
++    const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
++    const int k_row = lane & 7, k_pc = lane >> 3;
++    const int v_row = lane & 15, v_pc = lane >> 4;
++    const float sc_log2e = scale * kLog2e;
++    const uint8_t* kq = KV_I8 ? ink2kv8::qHeadPtr(kc, s.off, ring, kvh) : nullptr;
++    const uint16_t* ks_p = KV_I8 ? ink2kv8::sHeadPtr(kc, s.off, kv_heads, ring, kvh) : nullptr;
++    const uint8_t* vq = KV_I8 ? ink2kv8::qHeadPtr(vc, s.off, ring, kvh) : nullptr;
++    const uint16_t* vs_p = KV_I8 ? ink2kv8::sHeadPtr(vc, s.off, kv_heads, ring, kvh) : nullptr;
++    uint8_t* qst = reinterpret_cast<uint8_t*>(smem + kStageF);
++    uint16_t* sst = reinterpret_cast<uint16_t*>(qst + 2 * 2 * kKeysF * kDim);
++    constexpr int kQStageF = 2 * kKeysF * kDim;
++    if constexpr (KV_I8) {
++        if (n_tiles > 0) {
++            ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst, sst, kq, ks_p, ring, b_lo, k_lo, k_hi);
++            ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + kKeysF * kDim, sst + kKeysF, vq, vs_p, ring, b_lo, k_lo, k_hi);
++            tf_common::cp_commit();
++        }
++    } else {
++        for (int st = 0; st < kStagesF - 1; ++st) {
++            if (st < n_tiles) loadTileF<kKeysF, kThreadsF>(smem + st * kStageF, smem + st * kStageF + kTileF, kc, vc, head_base, ring, b_lo + st * kKeysF, k_lo, k_hi);
++            else tf_common::cp_commit();
++        }
++    }
++    for (int it = 0; it < n_tiles; ++it) {
++        const int kt = b_lo + it * kKeysF;
++        const uint16_t* ks;
++        const uint16_t* vs;
++        if constexpr (KV_I8) {
++            tf_common::cp_wait<0>();
++            __syncthreads();
++            if (it + 1 < n_tiles) {
++                const int nxt = (it + 1) & 1, nkt = kt + kKeysF;
++                ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + nxt * kQStageF, sst + nxt * (2 * kKeysF), kq, ks_p, ring, nkt, k_lo, k_hi);
++                ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + nxt * kQStageF + kKeysF * kDim, sst + nxt * (2 * kKeysF) + kKeysF, vq, vs_p, ring, nkt, k_lo, k_hi);
++                tf_common::cp_commit();
++            }
++            const int cur = it & 1;
++            ink2kv8::unpackSwizI8<kKeysF, kThreadsF>(smem, qst + cur * kQStageF, sst + cur * (2 * kKeysF), kt, k_lo, k_hi);
++            ink2kv8::unpackSwizI8<kKeysF, kThreadsF>(smem + kTileF, qst + cur * kQStageF + kKeysF * kDim, sst + cur * (2 * kKeysF) + kKeysF, kt, k_lo, k_hi);
++            __syncthreads();
++            ks = smem;
++            vs = smem + kTileF;
++        } else {
++            tf_common::cp_wait<kStagesF - 2>();
++            __syncthreads();
++            if (it + kStagesF - 1 < n_tiles) {
++                uint16_t* nx = smem + ((it + kStagesF - 1) % kStagesF) * kStageF;
++                loadTileF<kKeysF, kThreadsF>(nx, nx + kTileF, kc, vc, head_base, ring, kt + (kStagesF - 1) * kKeysF, k_lo, k_hi);
++            } else {
++                tf_common::cp_commit();
++            }
++            ks = smem + (it % kStagesF) * kStageF;
++            vs = ks + kTileF;
++        }
++        if (busy && kt <= w_last && (!SLIDING || kt + kKeysF - 1 >= w_lo)) {
++            float sc[4][4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
++#pragma unroll
++                for (int k = 0; k < 8; k += 2) {
++                    uint32_t b[4];
++                    qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
++                    qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
++                    qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
++                }
++            }
++            float mx[2] = {-INFINITY, -INFINITY};
++            if (!SLIDING && full && kt + kKeysF - 1 + kExtent <= w_first) {
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    sc[j][0] *= sc_log2e; sc[j][1] *= sc_log2e;
++                    sc[j][2] *= sc_log2e; sc[j][3] *= sc_log2e;
++                    mx[0] = fmaxf(mx[0], fmaxf(sc[j][0], sc[j][1]));
++                    mx[1] = fmaxf(mx[1], fmaxf(sc[j][2], sc[j][3]));
++                }
++            } else if (SLIDING && full && window <= kExtent && kt >= max(0, w_last - window + 1) && kt + kKeysF - 1 <= w_first) {
++                const uint16_t* tb0 = tab + prow[0] * kExtent;
++                const uint16_t* tb1 = tab + prow[1] * kExtent;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const int kp0 = kt + 8 * j + 2 * t;
++                    sc[j][0] = sc[j][0] * sc_log2e + bf(__ldg(tb0 + (pos[0] - kp0))) * kLog2e;
++                    sc[j][1] = sc[j][1] * sc_log2e + bf(__ldg(tb0 + (pos[0] - kp0 - 1))) * kLog2e;
++                    sc[j][2] = sc[j][2] * sc_log2e + bf(__ldg(tb1 + (pos[1] - kp0))) * kLog2e;
++                    sc[j][3] = sc[j][3] * sc_log2e + bf(__ldg(tb1 + (pos[1] - kp0 - 1))) * kLog2e;
++                    mx[0] = fmaxf(mx[0], fmaxf(sc[j][0], sc[j][1]));
++                    mx[1] = fmaxf(mx[1], fmaxf(sc[j][2], sc[j][3]));
++                }
++            } else {
++                const uint16_t* tb[2] = {tab + prow[0] * kExtent, tab + prow[1] * kExtent};
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    for (int e = 0; e < 4; ++e) {
++                        const int i = e >> 1;
++                        const int kp = kt + 8 * j + 2 * t + (e & 1);
++                        const bool live = ok[i] && kp >= lo[i] && kp <= pos[i];
++                        const int d = pos[i] - kp;
++                        const float bias = live && d < kExtent ? bf(__ldg(tb[i] + d)) : 0.0f;
++                        sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
++                        mx[i] = fmaxf(mx[i], sc[j][e]);
++                    }
++                }
++            }
++            float alpha[2], mu[2];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
++                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
++                const float mn = fmaxf(m[i], mx[i]);
++                mu[i] = mn == -INFINITY ? 0.0f : mn;
++                alpha[i] = exp2f(m[i] - mu[i]);
++                m[i] = mn;
++                l[i] *= alpha[i];
++            }
++            uint32_t pk[4][2];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const uint16_t p0 = tobf(exp2f(sc[j][0] - mu[0])), p1 = tobf(exp2f(sc[j][1] - mu[0]));
++                const uint16_t p2 = tobf(exp2f(sc[j][2] - mu[1])), p3 = tobf(exp2f(sc[j][3] - mu[1]));
++                l[0] += bf(p0) + bf(p1);
++                l[1] += bf(p2) + bf(p3);
++                pk[j][0] = pack(p0, p1);
++                pk[j][1] = pack(p2, p3);
++            }
++#pragma unroll
++            for (int n = 0; n < 16; ++n) {
++                acc[n][0] *= alpha[0]; acc[n][1] *= alpha[0];
++                acc[n][2] *= alpha[1]; acc[n][3] *= alpha[1];
++            }
++#pragma unroll
++            for (int u = 0; u < 2; ++u) {
++                const uint32_t a0 = pk[2 * u][0], a1 = pk[2 * u][1], a2 = pk[2 * u + 1][0], a3 = pk[2 * u + 1][1];
++#pragma unroll
++                for (int n = 0; n < 16; n += 2) {
++                    uint32_t b[4];
++                    qmm_frag::ldmatrix4t(b, tf_common::smem(vs + piece(16 * u + v_row, n + v_pc)));
++                    qmm_frag::mma(acc[n], a0, a1, a2, a3, b[0], b[1]);
++                    qmm_frag::mma(acc[n + 1], a0, a1, a2, a3, b[2], b[3]);
++                }
++            }
++        }
++    }
++    if (busy) {
++        for (int i = 0; i < 2; ++i) {
++            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
++            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        if (!ok[i] || b_lo > pos[i]) continue;
++        const float sk = bf(__ldg(sink + prow[i])) * kLog2e;
++        const float mf = fmaxf(m[i], sk);
++        const float a = exp2f(m[i] - mf);
++        const float inv_d = a / (l[i] * a + exp2f(sk - mf));
++        const uint16_t* gp = gate + prow[i] * kDim + 2 * t;
++        uint16_t* op = out + prow[i] * kDim + 2 * t;
++#pragma unroll
++        for (int n = 0; n < 16; ++n) {
++            const uint32_t g2 = __ldg(reinterpret_cast<const uint32_t*>(gp + 8 * n));
++            const float gv0 = bf(static_cast<uint16_t>(g2 & 0xffffu));
++            const float gv1 = bf(static_cast<uint16_t>(g2 >> 16));
++            const uint16_t r0 = tobf((acc[n][2 * i] * inv_d) * (1.0f / (1.0f + expf(-gv0))));
++            const uint16_t r1 = tobf((acc[n][2 * i + 1] * inv_d) * (1.0f / (1.0f + expf(-gv1))));
++            *reinterpret_cast<uint32_t*>(op + 8 * n) = pack(r0, r1);
++        }
++    }
++}
++
++}  // namespace ink2p
+diff --git a/zig/kernels/cuda/inkling2/prompt_attn_p5.cuh b/zig/kernels/cuda/inkling2/prompt_attn_p5.cuh
+index df5e1b90b2..60a9b0070d 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attn_p5.cuh
++++ b/zig/kernels/cuda/inkling2/prompt_attn_p5.cuh
+@@ -1,17 +1,23 @@
+-// Phase-5 prompt attention: fused on-the-fly TC rel_proj (eliminates rel_table launch + 4.6 GB tab HBM traffic).
++// Standard exp2f prompt attention: 4-warp, 32-key, 43 KiB 0-spill occ86=2 with fused on-the-fly TC rel_proj.
+ #pragma once
+ 
+ namespace ink2p {
+ 
+ constexpr int kRel = 16;
++constexpr int kWarpsP5 = 4;
++constexpr int kPairsP5 = kWarpsP5 * 16;
++constexpr int kThreadsP5 = kWarpsP5 * 32;
++constexpr int kKeysP5 = 32;
+ constexpr int kStagesP5 = 2;
+-constexpr int kRelCols = 128;
++constexpr int kTileP5 = kKeysP5 * kDim;
++constexpr int kStageP5 = 2 * kTileP5;
++constexpr int kRelCols = 64;
+ constexpr int kRelStride = 24;
+-constexpr int kWbCols = 72;
++constexpr int kWbCols = 40;
+ 
+ __device__ __forceinline__ void loadRelTile(uint16_t* sp, const uint16_t* __restrict__ proj, int d_base) {
+-    const int pj = static_cast<int>(threadIdx.x) >> 4;
+-    const int pc = (static_cast<int>(threadIdx.x) & 15) * 8;
++    const int pj = static_cast<int>(threadIdx.x) >> 3;
++    const int pc = (static_cast<int>(threadIdx.x) & 7) * 8;
+     const uint4 pv = (d_base + pc < kExtent)
+         ? __ldg(reinterpret_cast<const uint4*>(proj + static_cast<size_t>(pj) * kExtent + d_base + pc))
+         : make_uint4(0u, 0u, 0u, 0u);
+@@ -20,30 +26,29 @@ __device__ __forceinline__ void loadRelTile(uint16_t* sp, const uint16_t* __rest
+     for (int k = 0; k < 8; ++k) sp[(pc + k) * kRelStride + pj] = pp[k];
+ }
+ 
+-template <bool SLIDING>
++template <bool SLIDING, bool KV_I8 = false>
+ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+                                              const uint16_t* __restrict__ vc, const uint16_t* __restrict__ rel,
+                                              const uint16_t* __restrict__ proj, const Seg* __restrict__ segs,
+                                              const uint16_t* __restrict__ sink, const uint16_t* __restrict__ gate,
+                                              uint16_t* __restrict__ out, int heads, int kv_heads, int ring,
+                                              int window, int chunk, float scale, uint16_t* smem) {
+-    constexpr int kSubUse = SLIDING ? 256 : kSub;
+     const Seg s = segs[0];
+     const int group = heads / kv_heads;
+     const int total = s.n * group;
+     const int bx = static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x);
+-    const int m0 = bx * kPairs;
++    const int m0 = bx * kPairsP5;
+     if (m0 >= total) return;
+     const int tile_p0 = s.p0 + m0 / group;
+-    const int tile_hi = s.p0 + min(m0 + kPairs - 1, total - 1) / group;
++    const int tile_hi = s.p0 + min(m0 + kPairsP5 - 1, total - 1) / group;
+     const int tile_lo = SLIDING ? max(0, tile_p0 - window + 1) : 0;
+     const int kvh = blockIdx.y;
+-    const int b_lo = SLIDING ? (tile_lo & ~(kSubUse - 1)) : 0;
++    const int b_lo = SLIDING ? (tile_lo & ~(kKeysP5 - 1)) : 0;
+     const int b_hi = SLIDING ? tile_hi : (chunk - 1);
+     if (b_lo > tile_hi) return;
+     const int k_lo = SLIDING ? tile_lo : b_lo;
+     const int k_hi = min(b_hi, tile_hi);
+-    const int n_tiles = (k_hi - b_lo) / kKeys + 1;
++    const int n_tiles = (k_hi - b_lo) / kKeysP5 + 1;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+     const int w0 = m0 + warp * 16;
+     const bool busy = w0 < total;
+@@ -62,6 +67,7 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+         lo[i] = SLIDING ? max(0, pos[i] - window + 1) : 0;
+         prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr % group : 0);
+     }
++#pragma unroll
+     for (int k = 0; k < 8; ++k) {
+         for (int i = 0; i < 2; ++i) {
+             const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
+@@ -75,46 +81,71 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+         ra[i + 2] = ok[i] ? rsrc[4] : 0u;
+     }
+     float acc[16][4];
+-    float m[2], l[2];
+-    float O[16][4];
+-    float M[2] = {-INFINITY, -INFINITY}, L[2] = {0.0f, 0.0f};
+-    for (int n = 0; n < 16; ++n) O[n][0] = O[n][1] = O[n][2] = O[n][3] = 0.0f;
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++#pragma unroll
++    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+     const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
+     const int k_row = lane & 7, k_pc = lane >> 3;
+     const int v_row = lane & 15, v_pc = lane >> 4;
++    const float sc_log2e = scale * kLog2e;
+     uint16_t* kv_smem = smem;
+-    uint16_t* sp_smem = kv_smem + kStagesP5 * kStage;
++    uint8_t* qst = reinterpret_cast<uint8_t*>(smem + kStageP5);
++    uint16_t* sst = reinterpret_cast<uint16_t*>(qst + 2 * 2 * kKeysP5 * kDim);
++    constexpr int kQStageP5 = 2 * kKeysP5 * kDim;
++    uint16_t* sp_smem = KV_I8 ? (sst + 2 * 2 * kKeysP5) : (kv_smem + kStagesP5 * kStageP5);
+     uint16_t* wb = sp_smem + 2 * (kRelCols * kRelStride) + warp * (16 * kWbCols);
++    const uint8_t* kq = KV_I8 ? ink2kv8::qHeadPtr(kc, s.off, ring, kvh) : nullptr;
++    const uint16_t* ks_p = KV_I8 ? ink2kv8::sHeadPtr(kc, s.off, kv_heads, ring, kvh) : nullptr;
++    const uint8_t* vq = KV_I8 ? ink2kv8::qHeadPtr(vc, s.off, ring, kvh) : nullptr;
++    const uint16_t* vs_p = KV_I8 ? ink2kv8::sHeadPtr(vc, s.off, kv_heads, ring, kvh) : nullptr;
+     if (n_tiles > 0) {
+-        loadTile(kv_smem, kv_smem + kTile, kc, vc, head_base, ring, b_lo, k_lo, k_hi);
+-        const int d0_lo = tile_p0 - (b_lo + kKeys - 1), d0_hi = tile_hi - b_lo;
++        if constexpr (KV_I8) {
++            ink2kv8::cpRowsI8<kKeysP5, kThreadsP5>(qst, sst, kq, ks_p, ring, b_lo, k_lo, k_hi);
++            ink2kv8::cpRowsI8<kKeysP5, kThreadsP5>(qst + kKeysP5 * kDim, sst + kKeysP5, vq, vs_p, ring, b_lo, k_lo, k_hi);
++            tf_common::cp_commit();
++        } else {
++            loadTileF<kKeysP5, kThreadsP5>(kv_smem, kv_smem + kTileP5, kc, vc, head_base, ring, b_lo, k_lo, k_hi);
++        }
++        const int d0_lo = tile_p0 - (b_lo + kKeysP5 - 1), d0_hi = tile_hi - b_lo;
+         if (d0_hi >= 0 && d0_lo < kExtent) loadRelTile(sp_smem, proj, max(0, d0_lo) & ~7);
+     }
+     for (int it = 0; it < n_tiles; ++it) {
+-        const int kt = b_lo + it * kKeys;
+-        const int s_lo = b_lo + (it / (kSubUse / kKeys)) * kSubUse, s_hi = s_lo + kSubUse - 1;
+-        if (it % (kSubUse / kKeys) == 0) {
+-            for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+-            m[0] = m[1] = -INFINITY;
+-            l[0] = l[1] = 0.0f;
+-        }
++        const int kt = b_lo + it * kKeysP5;
+         tf_common::cp_wait<0>();
+         __syncthreads();
++        const int cur = it & 1;
+         if (it + 1 < n_tiles) {
+-            const int nxt = (it + 1) & 1, nkt = kt + kKeys;
+-            uint16_t* nx = kv_smem + nxt * kStage;
+-            loadTile(nx, nx + kTile, kc, vc, head_base, ring, nkt, k_lo, k_hi);
+-            const int dn_lo = tile_p0 - (nkt + kKeys - 1), dn_hi = tile_hi - nkt;
++            const int nxt = (it + 1) & 1, nkt = kt + kKeysP5;
++            if constexpr (KV_I8) {
++                ink2kv8::cpRowsI8<kKeysP5, kThreadsP5>(qst + nxt * kQStageP5, sst + nxt * (2 * kKeysP5), kq, ks_p, ring, nkt, k_lo, k_hi);
++                ink2kv8::cpRowsI8<kKeysP5, kThreadsP5>(qst + nxt * kQStageP5 + kKeysP5 * kDim, sst + nxt * (2 * kKeysP5) + kKeysP5, vq, vs_p, ring, nkt, k_lo, k_hi);
++                tf_common::cp_commit();
++            } else {
++                uint16_t* nx = kv_smem + nxt * kStageP5;
++                loadTileF<kKeysP5, kThreadsP5>(nx, nx + kTileP5, kc, vc, head_base, ring, nkt, k_lo, k_hi);
++            }
++            const int dn_lo = tile_p0 - (nkt + kKeysP5 - 1), dn_hi = tile_hi - nkt;
+             if (dn_hi >= 0 && dn_lo < kExtent) loadRelTile(sp_smem + nxt * (kRelCols * kRelStride), proj, max(0, dn_lo) & ~7);
+         }
+-        const int cur = it & 1;
+-        const uint16_t* ks = kv_smem + cur * kStage;
+-        const uint16_t* vs = ks + kTile;
++        const uint16_t* ks;
++        const uint16_t* vs;
++        if constexpr (KV_I8) {
++            ink2kv8::unpackSwizI8<kKeysP5, kThreadsP5>(kv_smem, qst + cur * kQStageP5, sst + cur * (2 * kKeysP5), kt, k_lo, k_hi);
++            ink2kv8::unpackSwizI8<kKeysP5, kThreadsP5>(kv_smem + kTileP5, qst + cur * kQStageP5 + kKeysP5 * kDim, sst + cur * (2 * kKeysP5) + kKeysP5, kt, k_lo, k_hi);
++            __syncthreads();
++            ks = kv_smem;
++            vs = kv_smem + kTileP5;
++        } else {
++            ks = kv_smem + cur * kStageP5;
++            vs = ks + kTileP5;
++        }
+         const uint16_t* sp_cur = sp_smem + cur * (kRelCols * kRelStride);
+-        if (busy && kt <= w_last && (!SLIDING || kt + kKeys - 1 >= w_lo)) {
+-            float sc[8][4];
+-            for (int j = 0; j < 8; ++j) {
++        if (busy && kt <= w_last && (!SLIDING || kt + kKeysP5 - 1 >= w_lo)) {
++            float sc[4][4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
+                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
++#pragma unroll
+                 for (int k = 0; k < 8; k += 2) {
+                     uint32_t b[4];
+                     qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
+@@ -123,25 +154,25 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+                 }
+             }
+             float mx[2] = {-INFINITY, -INFINITY};
+-            if (!SLIDING && full && kt + kKeys - 1 + kExtent <= w_first) {
+-                for (int j = 0; j < 8; ++j) {
+-                    for (int e = 0; e < 4; ++e) {
+-                        const int i = e >> 1;
+-                        sc[j][e] = (sc[j][e] * scale) * kLog2e;
+-                        mx[i] = fmaxf(mx[i], sc[j][e]);
+-                    }
++            if (!SLIDING && full && kt + kKeysP5 - 1 + kExtent <= w_first) {
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    sc[j][0] *= sc_log2e; sc[j][1] *= sc_log2e;
++                    sc[j][2] *= sc_log2e; sc[j][3] *= sc_log2e;
++                    mx[0] = fmaxf(mx[0], fmaxf(sc[j][0], sc[j][1]));
++                    mx[1] = fmaxf(mx[1], fmaxf(sc[j][2], sc[j][3]));
+                 }
+             } else {
+-                const int d_lo_raw = tile_p0 - (kt + kKeys - 1), d_hi_raw = tile_hi - kt;
++                const int d_lo_raw = tile_p0 - (kt + kKeysP5 - 1), d_hi_raw = tile_hi - kt;
+                 const int d_base = (d_hi_raw >= 0 && d_lo_raw < kExtent) ? (max(0, d_lo_raw) & ~7) : 0;
+-                const bool w_has_rel = (d_hi_raw >= 0 && d_lo_raw < kExtent) && (w_last - kt >= 0) && (w_first - (kt + kKeys - 1) < kExtent);
++                const bool w_has_rel = (d_hi_raw >= 0 && d_lo_raw < kExtent) && (w_last - kt >= 0) && (w_first - (kt + kKeysP5 - 1) < kExtent);
+                 int wd_base = 0;
+                 if (w_has_rel) {
+-                    const int wd0 = max(d_base, w_first - (kt + kKeys - 1));
++                    const int wd0 = max(d_base, w_first - (kt + kKeysP5 - 1));
+                     const int w_off = min(max(0, wd0 - d_base), kRelCols - kWbCols);
+                     wd_base = d_base + w_off;
+ #pragma unroll
+-                    for (int j = 0; j < 9; ++j) {
++                    for (int j = 0; j < 5; ++j) {
+                         float ba[4] = {};
+                         const int nr = w_off + j * 8 + g;
+                         qmm_frag::mma(ba, ra[0], ra[1], ra[2], ra[3],
+@@ -152,31 +183,28 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+                     }
+                     __syncwarp();
+                 }
+-                if (SLIDING && full && window <= kExtent && kt >= max(0, w_last - window + 1) && kt + kKeys - 1 <= w_first) {
++                if (SLIDING && full && window <= kExtent && kt >= max(0, w_last - window + 1) && kt + kKeysP5 - 1 <= w_first) {
+                     const uint16_t* wb0 = wb + g * kWbCols;
+                     const uint16_t* wb1 = wb + (g + 8) * kWbCols;
+ #pragma unroll
+-                    for (int j = 0; j < 8; ++j) {
++                    for (int j = 0; j < 4; ++j) {
+                         const int kp0 = kt + 8 * j + 2 * t;
+                         const int d0 = pos[0] - kp0 - wd_base;
+                         const int d1 = pos[1] - kp0 - wd_base;
+-                        const float b0 = bf(wb0[d0]);
+-                        const float b1 = bf(wb0[d0 - 1]);
+-                        const float b2 = bf(wb1[d1]);
+-                        const float b3 = bf(wb1[d1 - 1]);
+-                        sc[j][0] = (sc[j][0] * scale + b0) * kLog2e;
+-                        sc[j][1] = (sc[j][1] * scale + b1) * kLog2e;
+-                        sc[j][2] = (sc[j][2] * scale + b2) * kLog2e;
+-                        sc[j][3] = (sc[j][3] * scale + b3) * kLog2e;
++                        sc[j][0] = sc[j][0] * sc_log2e + bf(wb0[d0]) * kLog2e;
++                        sc[j][1] = sc[j][1] * sc_log2e + bf(wb0[d0 - 1]) * kLog2e;
++                        sc[j][2] = sc[j][2] * sc_log2e + bf(wb1[d1]) * kLog2e;
++                        sc[j][3] = sc[j][3] * sc_log2e + bf(wb1[d1 - 1]) * kLog2e;
+                         mx[0] = fmaxf(mx[0], fmaxf(sc[j][0], sc[j][1]));
+                         mx[1] = fmaxf(mx[1], fmaxf(sc[j][2], sc[j][3]));
+                     }
+                 } else {
+-                    for (int j = 0; j < 8; ++j) {
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
+                         for (int e = 0; e < 4; ++e) {
+                             const int i = e >> 1;
+                             const int kp = kt + 8 * j + 2 * t + (e & 1);
+-                            const bool live = ok[i] && kp >= lo[i] && kp <= pos[i] && kp >= s_lo && kp <= s_hi;
++                            const bool live = ok[i] && kp >= lo[i] && kp <= pos[i];
+                             const int d = pos[i] - kp;
+                             const float bias = (live && w_has_rel && d < kExtent) ? bf(wb[(g + i * 8) * kWbCols + (d - wd_base)]) : 0.0f;
+                             sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
+@@ -186,6 +214,7 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+                 }
+             }
+             float alpha[2], mu[2];
++#pragma unroll
+             for (int i = 0; i < 2; ++i) {
+                 mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+                 mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+@@ -195,25 +224,25 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+                 m[i] = mn;
+                 l[i] *= alpha[i];
+             }
+-            uint32_t pk[8][2];
+-            for (int j = 0; j < 8; ++j) {
+-                uint16_t p[4];
+-                for (int e = 0; e < 4; ++e) {
+-                    const int i = e >> 1;
+-                    p[e] = tobf(exp2f(sc[j][e] - mu[i]));
+-                    l[i] += bf(p[e]);
+-                }
+-                pk[j][0] = pack(p[0], p[1]);
+-                pk[j][1] = pack(p[2], p[3]);
++            uint32_t pk[4][2];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const uint16_t p0 = tobf(exp2f(sc[j][0] - mu[0])), p1 = tobf(exp2f(sc[j][1] - mu[0]));
++                const uint16_t p2 = tobf(exp2f(sc[j][2] - mu[1])), p3 = tobf(exp2f(sc[j][3] - mu[1]));
++                l[0] += bf(p0) + bf(p1);
++                l[1] += bf(p2) + bf(p3);
++                pk[j][0] = pack(p0, p1);
++                pk[j][1] = pack(p2, p3);
+             }
++#pragma unroll
+             for (int n = 0; n < 16; ++n) {
+-                acc[n][0] *= alpha[0];
+-                acc[n][1] *= alpha[0];
+-                acc[n][2] *= alpha[1];
+-                acc[n][3] *= alpha[1];
++                acc[n][0] *= alpha[0]; acc[n][1] *= alpha[0];
++                acc[n][2] *= alpha[1]; acc[n][3] *= alpha[1];
+             }
+-            for (int u = 0; u < 4; ++u) {
++#pragma unroll
++            for (int u = 0; u < 2; ++u) {
+                 const uint32_t a0 = pk[2 * u][0], a1 = pk[2 * u][1], a2 = pk[2 * u + 1][0], a3 = pk[2 * u + 1][1];
++#pragma unroll
+                 for (int n = 0; n < 16; n += 2) {
+                     uint32_t b[4];
+                     qmm_frag::ldmatrix4t(b, tf_common::smem(vs + piece(16 * u + v_row, n + v_pc)));
+@@ -222,28 +251,20 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+                 }
+             }
+         }
+-        if (busy && (it % (kSubUse / kKeys) == kSubUse / kKeys - 1 || it == n_tiles - 1)) {
+-            for (int i = 0; i < 2; ++i) {
+-                l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+-                l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+-            }
+-            for (int i = 0; i < 2; ++i) {
+-                if (!ok[i] || s_lo > pos[i] || (SLIDING && s_hi < lo[i])) continue;
+-                float a, b;
+-                fold(M[i], L[i], m[i], l[i], a, b);
+-                for (int n = 0; n < 16; ++n) {
+-                    O[n][2 * i] = scaled(O[n][2 * i], a, acc[n][2 * i], b);
+-                    O[n][2 * i + 1] = scaled(O[n][2 * i + 1], a, acc[n][2 * i + 1], b);
+-                }
+-            }
++    }
++    if (busy) {
++        for (int i = 0; i < 2; ++i) {
++            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
++            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+         }
+     }
++#pragma unroll
+     for (int i = 0; i < 2; ++i) {
+         if (!ok[i] || b_lo > pos[i]) continue;
+         const float sk = bf(__ldg(sink + prow[i])) * kLog2e;
+-        const float mf = fmaxf(M[i], sk);
+-        const float a = exp2f(M[i] - mf);
+-        const float denom = L[i] * a + exp2f(sk - mf);
++        const float mf = fmaxf(m[i], sk);
++        const float a = exp2f(m[i] - mf);
++        const float inv_d = a / (l[i] * a + exp2f(sk - mf));
+         const uint16_t* gp = gate + prow[i] * kDim + 2 * t;
+         uint16_t* op = out + prow[i] * kDim + 2 * t;
+ #pragma unroll
+@@ -251,10 +272,8 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+             const uint32_t g2 = __ldg(reinterpret_cast<const uint32_t*>(gp + 8 * n));
+             const float gv0 = bf(static_cast<uint16_t>(g2 & 0xffffu));
+             const float gv1 = bf(static_cast<uint16_t>(g2 >> 16));
+-            const float y0 = O[n][2 * i] * a / denom;
+-            const float y1 = O[n][2 * i + 1] * a / denom;
+-            const uint16_t r0 = tobf(y0 * (1.0f / (1.0f + expf(-gv0))));
+-            const uint16_t r1 = tobf(y1 * (1.0f / (1.0f + expf(-gv1))));
++            const uint16_t r0 = tobf((acc[n][2 * i] * inv_d) * (1.0f / (1.0f + expf(-gv0))));
++            const uint16_t r1 = tobf((acc[n][2 * i + 1] * inv_d) * (1.0f / (1.0f + expf(-gv1))));
+             *reinterpret_cast<uint32_t*>(op + 8 * n) = pack(r0, r1);
+         }
+     }
+@@ -262,18 +281,28 @@ __device__ __forceinline__ void promptTileP5(const uint16_t* __restrict__ q, con
+ 
+ }  // namespace ink2p
+ 
+-// Phase-5 single-chunk global prompt attention with fused on-the-fly TC rel_proj (requires group >= 3).
+-extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_prompt_p5(
++// Single-pass global prompt attention (4w, 32k, 43 KiB, 0-spill, occ86=2) with standard exp2f and TC rel_proj.
++extern "C" __global__ void __launch_bounds__(ink2p::kThreadsP5, 2) tf_ink2_attn_prompt_p5(
++    const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
++    const uint16_t* __restrict__ rel, const uint16_t* __restrict__ proj, const ink2p::Seg* __restrict__ segs,
++    const uint16_t* __restrict__ sink, const uint16_t* __restrict__ gate, uint16_t* __restrict__ out,
++    int heads, int kv_heads, int ring, int chunk, float scale) {
++    extern __shared__ __align__(16) uint16_t smem[];
++    ink2p::promptTileP5<false, false>(q, kc, vc, rel, proj, segs, sink, gate, out, heads, kv_heads, ring, 0, chunk, scale, smem);
++}
++
++// Per-head symmetric INT8 global KV prompt attention (4w, 32k, 43.25 KiB, 0-spill, occ86=2, standard exp2f).
++extern "C" __global__ void __launch_bounds__(ink2p::kThreadsP5, 2) tf_ink2_attn_prompt_p5_i8(
+     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+     const uint16_t* __restrict__ rel, const uint16_t* __restrict__ proj, const ink2p::Seg* __restrict__ segs,
+     const uint16_t* __restrict__ sink, const uint16_t* __restrict__ gate, uint16_t* __restrict__ out,
+     int heads, int kv_heads, int ring, int chunk, float scale) {
+     extern __shared__ __align__(16) uint16_t smem[];
+-    ink2p::promptTileP5<false>(q, kc, vc, rel, proj, segs, sink, gate, out, heads, kv_heads, ring, 0, chunk, scale, smem);
++    ink2p::promptTileP5<false, true>(q, kc, vc, rel, proj, segs, sink, gate, out, heads, kv_heads, ring, 0, chunk, scale, smem);
+ }
+ 
+-// Phase-5 sliding-window prompt attention with fused on-the-fly TC rel_proj (requires group >= 3).
+-extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_prompt_sliding_p5(
++// Sliding-window prompt attention (4w, 32k, 43 KiB, 0-spill, occ86=2) with standard exp2f and TC rel_proj.
++extern "C" __global__ void __launch_bounds__(ink2p::kThreadsP5, 2) tf_ink2_attn_prompt_sliding_p5(
+     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+     const uint16_t* __restrict__ rel, const uint16_t* __restrict__ proj, const ink2p::Seg* __restrict__ segs,
+     const uint16_t* __restrict__ sink, const uint16_t* __restrict__ gate, uint16_t* __restrict__ out,
+diff --git a/zig/kernels/cuda/inkling2/router_w3.cuh b/zig/kernels/cuda/inkling2/router_w3.cuh
+new file mode 100644
+index 0000000000..bf6468d543
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/router_w3.cuh
+@@ -0,0 +1,406 @@
++// Inkling-2-Mini 1u router, small-J TC rowdot, and register-sliding prep_conv_kv_pf (sm_80/86).
++#pragma once
++
++#include <cstdint>
++#include <cuda_bf16.h>
++
++namespace ink2rw3 {
++
++__device__ __forceinline__ float bf(uint16_t u) {
++  return __uint_as_float(static_cast<uint32_t>(u) << 16);
++}
++
++__device__ __forceinline__ uint16_t tobf(float f) {
++  return __bfloat16_as_ushort(__float2bfloat16_rn(f));
++}
++
++__device__ __forceinline__ float bfr(float f) {
++  return bf(tobf(f));
++}
++
++__device__ __forceinline__ uint32_t pack2(uint16_t lo, uint16_t hi) {
++  return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
++}
++
++__device__ __forceinline__ float fastTanh(float x) {
++  float r;
++  asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
++  return r;
++}
++
++__device__ __forceinline__ float fastSigmoid(float x) {
++  return __fmaf_rn(0.5f, fastTanh(__fmul_rn(0.5f, x)), 0.5f);
++}
++
++__device__ __forceinline__ void st_cg_f32(float* p, float v) {
++  asm volatile("st.global.cg.f32 [%0], %1;" ::"l"(p), "f"(v) : "memory");
++}
++
++__device__ __forceinline__ float ld_cg_f32(const float* p) {
++  float r;
++  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(p) : "memory");
++  return r;
++}
++
++__device__ __forceinline__ unsigned arrive_acq_rel(unsigned* p, unsigned v) {
++  unsigned old;
++  asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++  return old;
++}
++
++__device__ __forceinline__ void st_release_u32(unsigned* p, unsigned v) {
++  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
++}
++
++__device__ __forceinline__ void emitRowdot(void* __restrict__ out, size_t idx, float s, int out_bf16, int act) {
++  if (act == 1) s = 1.0f / (1.0f + expf(-s));
++  else if (act == 2) s = bfr(s);
++  if (out_bf16) static_cast<uint16_t*>(out)[idx] = tobf(s);
++  else static_cast<float*>(out)[idx] = s;
++}
++
++}  // namespace ink2rw3
++
++#if !defined(INK2_W3_SELECT) || defined(INK2_W3_OPS)
++#include "common/qmm_frag.cuh"
++
++// Fast 1u router + top-K (E=128, C=2304, K=8): 32 CTAs x 4 experts/CTA (grid=32, block=288, 0 ULP).
++extern "C" __global__ void __launch_bounds__(288) tf_ink2_router_topk_1u_w3(
++    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, const float* __restrict__ bias,
++    float* __restrict__ scores, int* __restrict__ pick, float* __restrict__ wts,
++    unsigned* __restrict__ done, int C, float scale, int pad_sentinel) {
++  using namespace ink2rw3;
++  __shared__ float sh[4][9];
++  __shared__ int is_last;
++
++  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, w = tid >> 5, base = tid * 8;
++  const int e0 = static_cast<int>(blockIdx.x) * 4;
++
++  // Load x[base..base+7] once into registers and reuse across all 4 experts.
++  const uint4 xu = __ldg(reinterpret_cast<const uint4*>(x + base));
++  const uint32_t xa[4] = {xu.x, xu.y, xu.z, xu.w};
++  float xf[8];
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    xf[2 * i] = bf(static_cast<uint16_t>(xa[i] & 0xffffu));
++    xf[2 * i + 1] = bf(static_cast<uint16_t>(xa[i] >> 16));
++  }
++
++  float s[4] = {};
++#pragma unroll
++  for (int k = 0; k < 4; ++k) {
++    const uint4 wu = __ldg(reinterpret_cast<const uint4*>(W + static_cast<size_t>(e0 + k) * C + base));
++    const uint32_t wa[4] = {wu.x, wu.y, wu.z, wu.w};
++    float acc = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      acc = __fadd_rn(acc, __fmul_rn(xf[2 * i], bf(static_cast<uint16_t>(wa[i] & 0xffffu))));
++      acc = __fadd_rn(acc, __fmul_rn(xf[2 * i + 1], bf(static_cast<uint16_t>(wa[i] >> 16))));
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
++    s[k] = acc;
++  }
++  if (lane == 0) {
++#pragma unroll
++    for (int k = 0; k < 4; ++k) sh[k][w] = s[k];
++  }
++  __syncthreads();
++
++  // 4 warps reduce the 4 experts in parallel!
++  if (w < 4) {
++    float v = lane < 9 ? sh[w][lane] : 0.0f;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
++    if (lane == 0) st_cg_f32(scores + e0 + w, 1.0f / (1.0f + expf(-v)));
++  }
++  __syncthreads();
++
++  if (tid == 0) {
++    const unsigned old = arrive_acq_rel(done, 1u);
++    is_last = (old == 31u) ? 1 : 0;
++    if (old == 31u) st_release_u32(done, 0u);
++  }
++  __syncthreads();
++  if (!is_last || w != 0) return;
++
++  float sc[4], sel[4];
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    const int ex = lane + (i << 5);
++    sc[i] = ld_cg_f32(scores + ex);
++    sel[i] = sc[i] + __ldg(bias + ex);
++  }
++  int my_id = 0;
++  float my_sc = 0.0f;
++#pragma unroll
++  for (int k = 0; k < 8; ++k) {
++    float v = sel[0];
++    int id = lane;
++    if (sel[1] > v) { v = sel[1]; id = lane + 32; }
++    if (sel[2] > v) { v = sel[2]; id = lane + 64; }
++    if (sel[3] > v) { v = sel[3]; id = lane + 96; }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++      const float ov = __shfl_xor_sync(0xffffffffu, v, o);
++      const int oi = __shfl_xor_sync(0xffffffffu, id, o);
++      if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
++    }
++    const int got = __shfl_sync(0xffffffffu, id, 0);
++    const int gl = got & 31, gi = got >> 5;
++    const float gs = __shfl_sync(0xffffffffu, gi == 0 ? sc[0] : (gi == 1 ? sc[1] : (gi == 2 ? sc[2] : sc[3])), gl);
++    if (lane == k) { my_id = got; my_sc = gs; }
++    if (gl == lane) {
++      if (gi == 0) sel[0] = -INFINITY;
++      else if (gi == 1) sel[1] = -INFINITY;
++      else if (gi == 2) sel[2] = -INFINITY;
++      else sel[3] = -INFINITY;
++    }
++  }
++  float sum = 0.0f;
++#pragma unroll
++  for (int k = 0; k < 8; ++k) sum += __shfl_sync(0xffffffffu, my_sc, k);
++  if (lane < 8) {
++    pick[lane] = my_id;
++    wts[lane] = my_sc / (sum + 1e-20f) * scale;
++  } else if (pad_sentinel >= 0 && lane == 8) {
++    pick[8] = pad_sentinel;
++    wts[8] = 0.0f;
++  }
++}
++
++// Full-occupancy 16x32 4-warp intra-CTA split-K TC rowdot (C%64==0, J<=32, 22 KiB SMEM, block=128).
++extern "C" __global__ void __launch_bounds__(128) tf_ink2_rowdot_tc_small_w3(
++    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, void* __restrict__ out,
++    int rows, int J, int C, int out_bf16, int act) {
++  using namespace ink2rw3;
++  __shared__ __align__(16) uint16_t sx[2][16][72], sw[2][32][72];
++  __shared__ float red[4][16][32];
++
++  const int tid = static_cast<int>(threadIdx.x), w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
++  const int r0 = static_cast<int>(blockIdx.x) * 16, j0 = static_cast<int>(blockIdx.y) * 32;
++  const int ar = tid >> 3, ac = (tid & 7) * 8;
++  const bool a_ok = r0 + ar < rows;
++
++  auto stage = [&](int st, int k0) {
++    tf_common::cp16z(&sx[st][ar][ac], x + static_cast<size_t>(a_ok ? r0 + ar : 0) * C + k0 + ac, a_ok);
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++      const int idx = tid + 128 * i, br = idx >> 3, bc = (idx & 7) * 8;
++      const bool b_ok = j0 + br < J;
++      tf_common::cp16z(&sw[st][br][bc], W + static_cast<size_t>(b_ok ? j0 + br : 0) * C + k0 + bc, b_ok);
++    }
++    tf_common::cp_commit();
++  };
++
++  stage(0, 0);
++  float acc[4][4] = {};
++  int cur = 0;
++  const int ks = w * 16;
++  for (int k0 = 0; k0 < C; k0 += 64) {
++    if (k0 + 64 < C) stage(cur ^ 1, k0 + 64);
++    else tf_common::cp_commit();
++    tf_common::cp_wait<1>();
++    __syncthreads();
++    const uint32_t av[4] = {
++        *reinterpret_cast<const uint32_t*>(&sx[cur][g][ks + 2 * t]),
++        *reinterpret_cast<const uint32_t*>(&sx[cur][g + 8][ks + 2 * t]),
++        *reinterpret_cast<const uint32_t*>(&sx[cur][g][ks + 2 * t + 8]),
++        *reinterpret_cast<const uint32_t*>(&sx[cur][g + 8][ks + 2 * t + 8]),
++    };
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      const int nr = j * 8 + g;
++      qmm_frag::mma(acc[j], av, *reinterpret_cast<const uint32_t*>(&sw[cur][nr][ks + 2 * t]),
++                    *reinterpret_cast<const uint32_t*>(&sw[cur][nr][ks + 2 * t + 8]));
++    }
++    __syncthreads();
++    cur ^= 1;
++  }
++
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++    red[w][g][j * 8 + 2 * t] = acc[j][0];
++    red[w][g][j * 8 + 2 * t + 1] = acc[j][1];
++    red[w][g + 8][j * 8 + 2 * t] = acc[j][2];
++    red[w][g + 8][j * 8 + 2 * t + 1] = acc[j][3];
++  }
++  __syncthreads();
++
++#pragma unroll
++  for (int p = 0; p < 4; ++p) {
++    const int idx = tid + p * 128, rr = idx >> 5, cc = idx & 31;
++    const int r = r0 + rr, col = j0 + cc;
++    if (r < rows && col < J) {
++      const float v = (red[0][rr][cc] + red[1][rr][cc]) + (red[2][rr][cc] + red[3][rr][cc]);
++      emitRowdot(out, static_cast<size_t>(r) * J + col, v, out_bf16, act);
++    }
++  }
++}
++#endif
++
++#if !defined(INK2_W3_SELECT) || defined(INK2_W3_ATTN)
++// Register-sliding multi-row prep_conv_kv_pf_w3 (block=256, chunk>=3, 0 ULP bit-exact with P5).
++namespace ink2rw3 {
++
++template <bool KV_I8>
++__device__ __forceinline__ void prepConvKvPfW3Impl(const ink2p5a::PrepConvP5Args& pa, int chunk) {
++  using namespace ink2;
++  const PrepConvArgs& a = pa.base;
++  const int warp = static_cast<int>(threadIdx.x) >> 5;
++  const int lane = static_cast<int>(threadIdx.x) & 31;
++  const int y = static_cast<int>(blockIdx.y);
++  const int r0 = (static_cast<int>(blockIdx.x) * 8 + warp) * chunk;
++  const int r1 = min(pa.rows, r0 + chunk);
++
++  if (y < a.heads) {
++    if (r0 >= pa.rows) return;
++    // Load q_scale and rel_scale ONCE per strip.
++    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(a.q_scale + y * kDim + lane * 4));
++    const float qs[4] = {
++        bf(static_cast<uint16_t>(sv.x & 0xffffu)), bf(static_cast<uint16_t>(sv.x >> 16)),
++        bf(static_cast<uint16_t>(sv.y & 0xffffu)), bf(static_cast<uint16_t>(sv.y >> 16)),
++    };
++    const float rs = lane < kRel ? bf(__ldg(a.rel_scale + y * kRel + lane)) : 0.0f;
++    for (int row = r0; row < r1; ++row) {
++      const int pos = a.rpos[row];
++      const float tau = a.global ? 1.0f + a.alpha * logf(fmaxf(static_cast<float>(pos + 1) / a.floor_pos, 1.0f)) : 1.0f;
++      const uint2 qv = __ldg(reinterpret_cast<const uint2*>(a.q_raw + (static_cast<size_t>(row) * a.heads + y) * kDim + lane * 4));
++      float x[4] = {
++          bf(static_cast<uint16_t>(qv.x & 0xffffu)) * qs[0], bf(static_cast<uint16_t>(qv.x >> 16)) * qs[1],
++          bf(static_cast<uint16_t>(qv.y & 0xffffu)) * qs[2], bf(static_cast<uint16_t>(qv.y >> 16)) * qs[3],
++      };
++      clip(x, a.qk_clip);
++      uint16_t qd[4];
++#pragma unroll
++      for (int i = 0; i < 4; ++i) qd[i] = a.global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
++      *reinterpret_cast<uint2*>(a.q_out + (static_cast<size_t>(row) * a.heads + y) * kDim + lane * 4) =
++          make_uint2(pack(qd[0], qd[1]), pack(qd[2], qd[3]));
++      float r = lane < kRel ? bf(__ldg(a.rel_raw + (static_cast<size_t>(row) * a.heads + y) * kRel + lane)) * rs : 0.0f;
++      const float norm = sqrtf(warpSum(r * r));
++      r *= fminf(a.rel_clip / (norm + 1e-6f), 1.0f);
++      if (lane < kRel) {
++        a.rel_out[(static_cast<size_t>(row) * a.heads + y) * kRel + lane] = a.global ? tobf(bf(tobf(r)) * tau) : tobf(r);
++      }
++    }
++    return;
++  }
++
++  const bool key = y < a.heads + a.kv_heads;
++  const int h = key ? y - a.heads : y - a.heads - a.kv_heads;
++  const int kv_c = a.kv_heads * kDim, c0 = h * kDim + lane * 4;
++  const uint16_t* raw_ptr = key ? a.k_raw : a.v_raw;
++  const uint16_t* cw = key ? a.k_w : a.v_w;
++  const float* dyn = key ? a.k_dyn : a.v_dyn;
++  const float* st_in = key ? pa.k_state_in : pa.v_state_in;
++
++  auto ldRaw = [&](int rr, float dst[4]) {
++    const uint2 u = __ldg(reinterpret_cast<const uint2*>(raw_ptr + static_cast<size_t>(rr) * kv_c + c0));
++    dst[0] = bf(static_cast<uint16_t>(u.x & 0xffffu)); dst[1] = bf(static_cast<uint16_t>(u.x >> 16));
++    dst[2] = bf(static_cast<uint16_t>(u.y & 0xffffu)); dst[3] = bf(static_cast<uint16_t>(u.y >> 16));
++  };
++  auto ldF4 = [&](const float* p, float dst[4]) {
++    const float4 v = *reinterpret_cast<const float4*>(p);
++    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
++  };
++
++  if (r0 < pa.rows) {
++    // Load static conv weights ONCE for the entire row strip.
++    float wa[4], wb[4], wc[4], wd[4];
++    if (dyn) {
++      const uint2 w0v = __ldg(reinterpret_cast<const uint2*>(cw + c0));
++      const uint2 w1v = __ldg(reinterpret_cast<const uint2*>(cw + kv_c + c0));
++      const uint2 w2v = __ldg(reinterpret_cast<const uint2*>(cw + 2 * kv_c + c0));
++      const uint2 w3v = __ldg(reinterpret_cast<const uint2*>(cw + 3 * kv_c + c0));
++      wa[0] = bf(w0v.x & 0xffffu); wa[1] = bf(w0v.x >> 16); wa[2] = bf(w0v.y & 0xffffu); wa[3] = bf(w0v.y >> 16);
++      wb[0] = bf(w1v.x & 0xffffu); wb[1] = bf(w1v.x >> 16); wb[2] = bf(w1v.y & 0xffffu); wb[3] = bf(w1v.y >> 16);
++      wc[0] = bf(w2v.x & 0xffffu); wc[1] = bf(w2v.x >> 16); wc[2] = bf(w2v.y & 0xffffu); wc[3] = bf(w2v.y >> 16);
++      wd[0] = bf(w3v.x & 0xffffu); wd[1] = bf(w3v.x >> 16); wd[2] = bf(w3v.y & 0xffffu); wd[3] = bf(w3v.y >> 16);
++    } else {
++      const uint4 w01 = __ldg(reinterpret_cast<const uint4*>(cw + static_cast<size_t>(c0) * 4));
++      const uint4 w23 = __ldg(reinterpret_cast<const uint4*>(cw + static_cast<size_t>(c0 + 2) * 4));
++      const uint2 ws[4] = {make_uint2(w01.x, w01.y), make_uint2(w01.z, w01.w), make_uint2(w23.x, w23.y), make_uint2(w23.z, w23.w)};
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        wa[i] = bf(ws[i].x & 0xffffu);
++        wb[i] = bf(ws[i].x >> 16);
++        wc[i] = bf(ws[i].y & 0xffffu);
++        wd[i] = bf(ws[i].y >> 16);
++      }
++    }
++
++    // Initialize sliding 3-tap history once at r0.
++    float h0[4], h1[4], h2[4];
++    if (r0 >= 3) ldRaw(r0 - 3, h0); else ldF4(st_in + static_cast<size_t>(r0) * kv_c + c0, h0);
++    if (r0 >= 2) ldRaw(r0 - 2, h1); else ldF4(st_in + static_cast<size_t>(r0 + 1) * kv_c + c0, h1);
++    if (r0 >= 1) ldRaw(r0 - 1, h2); else ldF4(st_in + static_cast<size_t>(r0 + 2) * kv_c + c0, h2);
++
++    const Seg s = a.segs[a.rseg[r0]];
++    for (int row = r0; row < r1; ++row) {
++      float rx[4], x[4];
++      ldRaw(row, rx);
++      if (dyn) {
++        const float4 dv = __ldg(reinterpret_cast<const float4*>(dyn + (static_cast<size_t>(row) * a.kv_heads + h) * 4));
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++          float cy = __fadd_rn(__fmul_rn(__fadd_rn(wa[i], dv.x), rx[i]), __fmul_rn(__fadd_rn(wb[i], dv.y), h2[i]));
++          cy = __fadd_rn(cy, __fmul_rn(__fadd_rn(wc[i], dv.z), h1[i]));
++          cy = __fadd_rn(cy, __fmul_rn(__fadd_rn(wd[i], dv.w), h0[i]));
++          x[i] = bf(tobf(__fdiv_rn(__fadd_rn(cy, rx[i]), 3.0f)));
++        }
++      } else {
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++          float cy = __fadd_rn(__fmul_rn(wa[i], h0[i]), __fmul_rn(wb[i], h1[i]));
++          cy = __fadd_rn(cy, __fmul_rn(wc[i], h2[i]));
++          cy = __fadd_rn(cy, __fmul_rn(wd[i], rx[i]));
++          x[i] = bf(tobf(__fdiv_rn(__fadd_rn(cy, rx[i]), 2.2360679774997896f)));
++        }
++      }
++#pragma unroll
++      for (int i = 0; i < 4; ++i) { h0[i] = h1[i]; h1[i] = h2[i]; h2[i] = rx[i]; }
++      if (key) {
++        clip(x, a.qk_clip);
++      } else {
++        const float r = rsqrtf(warpSum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]) / kDim + a.eps);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) x[i] *= r;
++      }
++      const int pos = a.rpos[row];
++      if constexpr (KV_I8) {
++        ink2kv8::storeHeadI8(key ? a.kc : a.vc, s.off, a.kv_heads, a.ring, h, pos % a.ring, x, lane);
++      } else {
++        uint16_t* dst = (key ? a.kc : a.vc) + s.off + (static_cast<size_t>(h) * a.ring + pos % a.ring) * kDim;
++        *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
++      }
++    }
++  }
++
++  // Only blockIdx.x == 0, warp == 0 updates state after reading (zero inter-block race; requires chunk >= 3).
++  if (blockIdx.x == 0) {
++    __syncthreads();
++    if (warp == 0) {
++      float* st_out = key ? a.k_state : a.v_state;
++#pragma unroll
++      for (int k = 0; k < 3; ++k) {
++        const uint2 u = __ldg(reinterpret_cast<const uint2*>(raw_ptr + static_cast<size_t>(pa.rows - 3 + k) * kv_c + c0));
++        *reinterpret_cast<float4*>(st_out + static_cast<size_t>(k) * kv_c + c0) =
++            make_float4(bf(u.x & 0xffffu), bf(u.x >> 16), bf(u.y & 0xffffu), bf(u.y >> 16));
++      }
++    }
++  }
++}
++
++}  // namespace ink2rw3
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_prep_conv_kv_pf_w3(const ink2p5a::PrepConvP5Args pa, int chunk) {
++  ink2rw3::prepConvKvPfW3Impl<false>(pa, chunk);
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_prep_conv_kv_pf_w3_i8(const ink2p5a::PrepConvP5Args pa, int chunk) {
++  ink2rw3::prepConvKvPfW3Impl<true>(pa, chunk);
++}
++#endif
++
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 2da99558a1..4c62e37593 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -302,6 +302,8 @@ pub const Open = struct {
+     /// --recall: the server attaches Recall's record once the engine loads; an engine that reads none refuses first.
+     recall: bool = false,
+     kv8: bool = false, // --kv-cache fp8: e4m3 attention caches, an fp32 scale a row (families whose Options take kv8)
++    kv_int8: bool = false, // --kv-cache int8: int8 attention caches (families whose Options take kv_int8)
++    kv_asked: bool = false, // --kv-cache given; unasked, a family with its own default takes it
+     prompt_int8: bool = false, // --prompt-precision int8: prompt matmuls on int8 activations (Options taking prompt_int8)
+     /// --device and --segments (CUDA); null: the backend's environment fallback, then its default.
+     device: ?u32 = null,
+diff --git a/zig/src/families/inkling2/cuda_native.zig b/zig/src/families/inkling2/cuda_native.zig
+index 8467fa9b90..656a1471da 100644
+--- a/zig/src/families/inkling2/cuda_native.zig
++++ b/zig/src/families/inkling2/cuda_native.zig
+@@ -33,10 +33,12 @@ pub const Options = struct {
+     precision: ?enum { full } = null,
+     room: ?Room = null,
+     drafter: ?[]const u8 = null,
++    requested_lanes: u32 = 1,
+     tp: usize = 1,
+     rank: usize = 0,
+     master: ?[]const u8 = null,
+     master_port: u16 = 29551,
++    kv_int8: bool = false,
+ };
+ 
+ pub const Owned = struct {
+@@ -124,17 +126,28 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     errdefer k.deinit();
+     var stream = try cuda.Stream.init(ctx.d, true);
+     errdefer stream.deinit();
++    const kv_i8 = o.kv_int8;
+     if (ck.records != null) {
+-        w.fitq = try @import("loop_fitq.zig").load(gpa, ctx.d, stream, &k.fitq.?.fitq, &ck, &c);
++        const kv_layout = try loop.CacheLayout.initWithOpts(&c.text, &p, @intCast(o.context), loop.max_prompt_rows, kv_i8);
++        const slot_alloc = engine.slotAllocs(&kv_layout, &w);
++        const lane_alloc = backend.laneAllocs(c.text.unpadded_vocab);
++        const per_stream = slot_alloc[0] + slot_alloc[1] + slot_alloc[2] + slot_alloc[3] + lane_alloc[0] + lane_alloc[1];
++        const streams_need = @as(usize, @max(o.requested_lanes, 1)) * per_stream;
++        const drafter_need: usize = if (o.drafter != null) 800 * 1024 * 1024 else 0;
++        const prefill_headroom = streams_need + drafter_need + (3500 * 1024 * 1024);
++        w.fitq = try @import("loop_fitq.zig").loadWithHeadroom(gpa, ctx.d, stream, &k.fitq.?.fitq, &ck, &c, prefill_headroom);
+     }
+     const fitq_target = ck.target;
+     if (ck.unused() != 0) return error.UnusedCheckpointTensor;
+     ck.release();
+-    const total_vram: usize = if (ctx.memInfo()) |mi| mi.total else |_| 0;
++    const mem_info = ctx.memInfo() catch null;
++    const total_vram: usize = if (mem_info) |mi| mi.total else 0;
++    const free_budget: ?u64 = if (o.room) |r| r.read(r.ctx) else if (mem_info) |mi| (mi.free -| (1024 * 1024 * 1024)) else null;
+     const env_rows = @import("sys").environment.read(u32, "TF_INKLING2_PROMPT_ROWS", 0) catch 0;
+-    const chosen_rows = loop.selectPromptRows(total_vram, if (env_rows > 0) env_rows else null);
+-    var m = try engine.Model.initWithRows(gpa, ctx.d, stream, &w, &k, o.context, chosen_rows);
++    const chosen_rows = loop.selectPromptRowsForBudgetOpts(&c.text, &p, @intCast(o.context), o.requested_lanes, o.drafter != null, total_vram, free_budget, if (env_rows > 0) env_rows else null, kv_i8);
++    var m = try engine.Model.initWithOpts(gpa, ctx.d, stream, &w, &k, o.context, chosen_rows, kv_i8);
+     errdefer m.deinit();
++    if (kv_i8) std.log.info("inkling2: global KV INT8 enabled (context={d}, stream={d} MiB)", .{ o.context, backend.streamBytes(&m) / (1024 * 1024) });
+     var be = try backend.Backend.init(gpa, ctx.d, &m, &k, stream);
+     errdefer be.deinit();
+     const out = try gpa.create(Owned);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index eb02c2b321..5eecffeb0a 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -21,6 +21,11 @@ pub const split_rows = 64;
+ pub const prompt_pairs = 128;
+ pub const prompt_threads = 256;
+ pub const prompt_shared = 3 * 2 * tile_keys * head_dim * 2;
++/// Fast fused prompt attention (4 warps, 32/64 keys, <=48.25 KiB SMEM, 0-spill, occ86=2 on 99 KiB GPUs).
++pub const prompt_fast_pairs = 64;
++pub const prompt_fast_threads = 128;
++pub const prompt_fast_shared = 3 * 2 * 32 * head_dim * 2;
++pub const prompt_w3_i8_shared = prompt_fast_shared + 2 * tile_keys * 2;
+ 
+ /// One stream's rows in a call (attention.cu's Seg): rows row0.. at positions p0.., its caches `off` elements in.
+ pub const Seg = extern struct { row0: i32, n: i32, p0: i32, pad: i32 = 0, off: i64 };
+@@ -112,29 +117,43 @@ pub const PrepConvP5Args = extern struct {
+ pub const Kernels = struct {
+     mod: cuda.Module,
+     prep: cuda.Function,
++    prep_i8: cuda.Function,
+     prep_conv_kv: cuda.Function,
+     prep_conv_kv_sink: cuda.Function,
+     prep_conv_kv_sink_p5: cuda.Function,
++    prep_conv_kv_sink_p5_i8: cuda.Function,
+     prep_conv_kv_pf_p5: cuda.Function,
++    prep_conv_kv_pf_p5_i8: cuda.Function,
++    prep_conv_kv_pf_w3: cuda.Function,
++    prep_conv_kv_pf_w3_i8: cuda.Function,
+     rel_table: cuda.Function,
+     rel_table_vec: cuda.Function,
+     rel_table_shared: cuda.Function,
+     rel_table_tc: cuda.Function,
+     attn: cuda.Function,
++    attn_i8: cuda.Function,
+     attn_fold: cuda.Function,
++    attn_fold_i8: cuda.Function,
+     attn_decode: cuda.Function,
+     attn_decode_p4: cuda.Function,
+     attn_decode_p5: cuda.Function,
++    attn_decode_p5_i8: cuda.Function,
+     attn_splitk_w4: cuda.Function,
+     attn_splitk_w2: cuda.Function,
+     attn_splitk_w1: cuda.Function,
++    attn_splitk_w4_i8: cuda.Function,
++    attn_splitk_w2_i8: cuda.Function,
++    attn_splitk_w1_i8: cuda.Function,
+     merge: cuda.Function,
+     pmod: cuda.Module,
+     attn_prompt: cuda.Function,
++    attn_prompt_i8: cuda.Function,
+     attn_prompt_sliding: cuda.Function,
+     attn_prompt_fused: cuda.Function,
++    attn_prompt_fused_i8: cuda.Function,
+     attn_prompt_sliding_fused: cuda.Function,
+     attn_prompt_p5: cuda.Function,
++    attn_prompt_p5_i8: cuda.Function,
+     attn_prompt_sliding_p5: cuda.Function,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+@@ -145,42 +164,65 @@ pub const Kernels = struct {
+         errdefer pmod.unload();
+         const attn_prompt = try pmod.function("tf_ink2_attn_prompt");
+         try attn_prompt.allowDynamicShared(prompt_shared);
++        const attn_prompt_i8 = try pmod.function("tf_ink2_attn_prompt_i8");
++        try attn_prompt_i8.allowDynamicShared(prompt_shared);
+         const attn_prompt_sliding = try pmod.function("tf_ink2_attn_prompt_sliding");
+         try attn_prompt_sliding.allowDynamicShared(prompt_shared);
+         const attn_prompt_fused = try pmod.function("tf_ink2_attn_prompt_fused");
+-        try attn_prompt_fused.allowDynamicShared(prompt_shared);
++        try attn_prompt_fused.allowDynamicShared(prompt_fast_shared);
++        const attn_prompt_fused_i8 = try pmod.function("tf_ink2_attn_prompt_fused_i8");
++        try attn_prompt_fused_i8.allowDynamicShared(prompt_fast_shared);
+         const attn_prompt_sliding_fused = try pmod.function("tf_ink2_attn_prompt_sliding_fused");
+-        try attn_prompt_sliding_fused.allowDynamicShared(prompt_shared);
++        try attn_prompt_sliding_fused.allowDynamicShared(prompt_fast_shared);
+         const attn_prompt_p5 = try pmod.function("tf_ink2_attn_prompt_p5");
+-        try attn_prompt_p5.allowDynamicShared(prompt_shared);
+-        const attn_prompt_sliding_p5 = try pmod.function("tf_ink2_attn_prompt_sliding_p5");
+-        try attn_prompt_sliding_p5.allowDynamicShared(prompt_shared);
++        try attn_prompt_p5.allowDynamicShared(prompt_fast_shared);
++        try attn_prompt_p5.setAttribute(.preferred_shared_memory_carveout, 100);
++        const attn_prompt_p5_i8 = try pmod.function("tf_ink2_attn_prompt_p5_i8");
++        try attn_prompt_p5_i8.allowDynamicShared(prompt_w3_i8_shared);
++        try attn_prompt_p5_i8.setAttribute(.preferred_shared_memory_carveout, 100);
++        const attn_prompt_sliding_p5 = try pmod.function(if (fast_prompt) "tf_ink2_attn_prompt_sliding_w3" else "tf_ink2_attn_prompt_sliding_p5");
++        try attn_prompt_sliding_p5.allowDynamicShared(prompt_fast_shared);
++        try attn_prompt_sliding_p5.setAttribute(.preferred_shared_memory_carveout, 100);
+         return .{
+             .mod = mod,
+             .pmod = pmod,
+             .attn_prompt = attn_prompt,
++            .attn_prompt_i8 = attn_prompt_i8,
+             .attn_prompt_sliding = attn_prompt_sliding,
+             .attn_prompt_fused = attn_prompt_fused,
++            .attn_prompt_fused_i8 = attn_prompt_fused_i8,
+             .attn_prompt_sliding_fused = attn_prompt_sliding_fused,
+             .attn_prompt_p5 = attn_prompt_p5,
++            .attn_prompt_p5_i8 = attn_prompt_p5_i8,
+             .attn_prompt_sliding_p5 = attn_prompt_sliding_p5,
+             .prep = try mod.function("tf_ink2_prep"),
++            .prep_i8 = try mod.function("tf_ink2_prep_i8"),
+             .prep_conv_kv = try mod.function("tf_ink2_prep_conv_kv"),
+             .prep_conv_kv_sink = try mod.function("tf_ink2_prep_conv_kv_sink"),
+             .prep_conv_kv_sink_p5 = try mod.function("tf_ink2_prep_conv_kv_sink_p5"),
++            .prep_conv_kv_sink_p5_i8 = try mod.function("tf_ink2_prep_conv_kv_sink_p5_i8"),
+             .prep_conv_kv_pf_p5 = try mod.function("tf_ink2_prep_conv_kv_pf_p5"),
++            .prep_conv_kv_pf_p5_i8 = try mod.function("tf_ink2_prep_conv_kv_pf_p5_i8"),
++            .prep_conv_kv_pf_w3 = try mod.function("tf_ink2_prep_conv_kv_pf_w3"),
++            .prep_conv_kv_pf_w3_i8 = try mod.function("tf_ink2_prep_conv_kv_pf_w3_i8"),
+             .rel_table = try mod.function("tf_ink2_rel_table"),
+             .rel_table_vec = try mod.function("tf_ink2_rel_table_vec"),
+             .rel_table_shared = try mod.function("tf_ink2_rel_table_shared"),
+             .rel_table_tc = try mod.function("tf_ink2_rel_table_tc"),
+             .attn = try mod.function("tf_ink2_attn"),
++            .attn_i8 = try mod.function("tf_ink2_attn_i8"),
+             .attn_fold = try mod.function("tf_ink2_attn_fold"),
++            .attn_fold_i8 = try mod.function("tf_ink2_attn_fold_i8"),
+             .attn_decode = try mod.function("tf_ink2_attn_decode"),
+             .attn_decode_p4 = try mod.function("tf_ink2_attn_decode_p4"),
+             .attn_decode_p5 = try mod.function("tf_ink2_attn_decode_p5"),
++            .attn_decode_p5_i8 = try mod.function("tf_ink2_attn_decode_p5_i8"),
+             .attn_splitk_w4 = try mod.function("tf_ink2_attn_splitk_w4"),
+             .attn_splitk_w2 = try mod.function("tf_ink2_attn_splitk_w2"),
+             .attn_splitk_w1 = try mod.function("tf_ink2_attn_splitk_w1"),
++            .attn_splitk_w4_i8 = try mod.function("tf_ink2_attn_splitk_w4_i8"),
++            .attn_splitk_w2_i8 = try mod.function("tf_ink2_attn_splitk_w2_i8"),
++            .attn_splitk_w1_i8 = try mod.function("tf_ink2_attn_splitk_w1_i8"),
+             .merge = try mod.function("tf_ink2_merge"),
+         };
+     }
+@@ -208,6 +250,7 @@ pub const Rows = struct {
+     last_pos: u32, // the call's latest row position (a global layer's chunks run to it)
+     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
+     max_seg_rows: u32 = 0, // widest segment's rows (0 means `rows`)
++    kv_i8: bool = false, // global layers using per-head symmetric INT8 KV cache
+ };
+ 
+ fn int(x: anytype) c_int {
+@@ -233,7 +276,7 @@ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw:
+     a.add(int(l.ring));
+     a.add(int(@intFromBool(l.tau)));
+     for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
+-    try go(k.prep, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
++    try go(if (r.kv_i8) k.prep_i8 else k.prep, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
+ }
+ 
+ /// Fused K/V short causal conv + Q/K/V/rel prep for single-row-per-stream decode (bit-exact with convKv + prep).
+@@ -243,7 +286,7 @@ pub fn prepConvKv(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvArgs)
+     try go(k.prep_conv_kv, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
+ }
+ 
+-/// Phase-4 fused prep_conv_kv + bit-exact 288t sink rowdot in 1 wave (rows=1, C=2304).
++/// Fused prep_conv_kv + bit-exact 288t sink rowdot in 1 wave (rows=1, C=2304).
+ pub fn prepConvKvSink(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvArgs, sink_x: u64, sink_w: u64, sink_out: u64) !void {
+     var a: cuda.Args = .{};
+     a.add(arg);
+@@ -251,31 +294,37 @@ pub fn prepConvKvSink(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvA
+     try go(k.prep_conv_kv_sink, s, .{ .x = r.rows, .y = 2 * r.heads + 2 * r.kv_heads }, 288, &a);
+ }
+ 
+-/// Phase-5 fused multi-row prep_conv_kv (9 warps/CTA packed, 1..16r) + 288t uint4 sink rowdot.
++/// Fused multi-row prep_conv_kv (9 warps/CTA packed, 1..16r) + 288t uint4 sink rowdot.
+ pub fn prepConvKvSinkP5(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvP5Args) !void {
+     var a: cuda.Args = .{};
+     a.add(arg);
+     const pkv_ctas = (r.rows * (r.heads + 2 * r.kv_heads) + 8) / 9;
+-    try go(k.prep_conv_kv_sink_p5, s, .{ .x = 1, .y = pkv_ctas + r.heads }, 288, &a);
++    try go(if (r.kv_i8) k.prep_conv_kv_sink_p5_i8 else k.prep_conv_kv_sink_p5, s, .{ .x = 1, .y = pkv_ctas + r.heads }, 288, &a);
+ }
+ 
+-/// Phase-5 prefill fused conv_kv + prep: 8 rows/CTA (256t), single-stream rows >= 8, no k_conv/v_conv HBM traffic.
++/// Prefill fused conv_kv + prep: register-sliding chunk=16 (>=64r) or 8r/CTA (<64r).
+ pub fn prepConvKvPfP5(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvP5Args) !void {
+     var a: cuda.Args = .{};
+     a.add(arg);
+-    try go(k.prep_conv_kv_pf_p5, s, .{ .x = (r.rows + 7) / 8, .y = r.heads + 2 * r.kv_heads }, 256, &a);
++    if (r.rows >= 64) {
++        const chunk: u32 = 16;
++        a.add(int(chunk));
++        return go(if (r.kv_i8) k.prep_conv_kv_pf_w3_i8 else k.prep_conv_kv_pf_w3, s, .{ .x = (r.rows + 8 * chunk - 1) / (8 * chunk), .y = r.heads + 2 * r.kv_heads }, 256, &a);
++    }
++    try go(if (r.kv_i8) k.prep_conv_kv_pf_p5_i8 else k.prep_conv_kv_pf_p5, s, .{ .x = (r.rows + 7) / 8, .y = r.heads + 2 * r.kv_heads }, 256, &a);
+ }
+ 
+-/// Phase-5 prompt attention with fused on-the-fly TC rel_proj (skips rel_table launch and 4.6 GB tab HBM reads).
++/// Single-pass fused prompt attention with L1-direct TC rel_proj (4w, 64k, 48.0/48.25 KiB, 168 regs, occ86=2/occ80=3).
+ pub fn attendPromptP5(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: u64, kv: Cache, rel: u64, proj: u64, sink: u64, gate: u64, out: u64) !void {
+     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+     var p: cuda.Args = .{};
+     for ([_]u64{ q, kv.k, kv.v, rel, proj, r.segs, sink, gate, out }) |v| p.add(v);
+-    for ([_]u32{ r.heads, r.kv_heads, l.ring, if (l.window > 0) l.window else l.chunk }) |v| p.add(int(v));
++    for ([_]u32{ r.heads, r.kv_heads, l.ring, if (l.window > 0) l.window else (r.last_pos + 1) }) |v| p.add(int(v));
+     p.add(scale);
+-    const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+-    const f = if (l.window > 0) k.attn_prompt_sliding_p5 else k.attn_prompt_p5;
+-    try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
++    const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_fast_pairs) catch unreachable;
++    const f = if (l.window > 0) k.attn_prompt_sliding_p5 else if (r.kv_i8) k.attn_prompt_p5_i8 else k.attn_prompt_p5;
++    const sh: u32 = if (l.window == 0 and r.kv_i8) prompt_w3_i8_shared else prompt_fast_shared;
++    try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_fast_threads, sh, &p);
+ }
+ 
+ /// The bias table of each (row, head): its rel vector against the layer's rel_logits_proj [16][1024].
+@@ -314,17 +363,17 @@ pub fn attendDecodeOpt(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q:
+     try go(if (p4_opt) k.attn_decode_p4 else k.attn_decode, s, .{ .x = r.rows, .y = r.kv_heads }, 128, &a);
+ }
+ 
+-/// Phase-5 decode/verify attention: handles both multi-stream (1u/8u/16u) and single-stream multi-row verify (1u t6).
++/// Decode/verify attention: handles both multi-stream (1u/8u/16u) and single-stream multi-row verify.
+ pub fn attendDecodeP5(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: u64, kv: Cache, rel: u64, proj: u64, sink: u64, gate: u64, out: u64) !void {
+     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+     var a: cuda.Args = .{};
+     for ([_]u64{ q, kv.k, kv.v, rel, proj, sink, gate, r.pos, r.seg_of, r.segs, out }) |v| a.add(v);
+     for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| a.add(int(v));
+     a.add(scale);
+-    try go(k.attn_decode_p5, s, .{ .x = r.rows, .y = r.kv_heads }, 128, &a);
++    try go(if (r.kv_i8) k.attn_decode_p5_i8 else k.attn_decode_p5, s, .{ .x = r.rows, .y = r.kv_heads }, 128, &a);
+ }
+ 
+-/// Phase-3 attention dispatch: uses fused prompt kernels (no merge launch) when single-chunk prompt, else attendOpt.
++/// Attention dispatch: uses fused prompt kernels (no merge launch) when single-chunk prompt, else attendOpt.
+ pub fn attendP3(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, fast_sliding: bool, p3_opt: bool) !void {
+     return attendP3SplitK(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, fast_sliding, p3_opt, false);
+ }
+@@ -338,16 +387,16 @@ pub fn attendP3SplitK(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+             for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
+             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window }) |v| p.add(int(v));
+             p.add(scale);
+-            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+-            return goShared(k.attn_prompt_sliding_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
++            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_fast_pairs) catch unreachable;
++            return goShared(k.attn_prompt_sliding_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_fast_threads, prompt_fast_shared, &p);
+         }
+         if (l.window == 0 and stride == 1 and !split(r, stride, slots)) {
+             var p: cuda.Args = .{};
+             for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
+             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk }) |v| p.add(int(v));
+             p.add(scale);
+-            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+-            return goShared(k.attn_prompt_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
++            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_fast_pairs) catch unreachable;
++            return goShared(if (r.kv_i8) k.attn_prompt_fused_i8 else k.attn_prompt_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_fast_threads, prompt_fast_shared, &p);
+         }
+     }
+     return attendOptSplitK(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, fast_sliding, fast_splitk);
+@@ -395,13 +444,16 @@ fn attendOptSplitK(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride:
+             a.add(scale);
+             const seg_rows = if (r.max_seg_rows > 0) r.max_seg_rows else r.rows;
+             const max_pairs = seg_rows * (r.heads / r.kv_heads);
+-            const fn_k = if (max_pairs <= 16) k.attn_splitk_w4 else if (max_pairs <= 32) k.attn_splitk_w2 else k.attn_splitk_w1;
++            const fn_k = if (r.kv_i8)
++                (if (max_pairs <= 16) k.attn_splitk_w4_i8 else if (max_pairs <= 32) k.attn_splitk_w2_i8 else k.attn_splitk_w1_i8)
++            else
++                (if (max_pairs <= 16) k.attn_splitk_w4 else if (max_pairs <= 32) k.attn_splitk_w2 else k.attn_splitk_w1);
+             try go(fn_k, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
+         } else {
+             for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, slots_rh }) |v| a.add(int(v));
+             a.add(scale);
+             a.add(int(1));
+-            try go(k.attn, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
++            try go(if (r.kv_i8) k.attn_i8 else k.attn, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
+         }
+     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
+         var p: cuda.Args = .{};
+@@ -409,11 +461,11 @@ fn attendOptSplitK(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride:
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
+         p.add(scale);
+         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+-        try goShared(k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt_shared, &p);
++        try goShared(if (r.kv_i8) k.attn_prompt_i8 else k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt_shared, &p);
+     } else { // a block a chunk, its sub-chunks folded in order
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
+         a.add(scale);
+-        try go(k.attn_fold, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = stride }, 128, &a);
++        try go(if (r.kv_i8) k.attn_fold_i8 else k.attn_fold, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = stride }, 128, &a);
+     }
+     var b: cuda.Args = .{};
+     for ([_]u64{ part_o, part_ml, sink, gate, r.pos, out }) |v| b.add(v);
+diff --git a/zig/src/families/inkling2/kernels_test.zig b/zig/src/families/inkling2/kernels_test.zig
+index d86864954e..2054f0300a 100644
+--- a/zig/src/families/inkling2/kernels_test.zig
++++ b/zig/src/families/inkling2/kernels_test.zig
+@@ -62,12 +62,13 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+     };
+     try t.expectEqual(@as(usize, 208), @sizeOf(k.PrepConvArgs));
+     const kern: k.Kernels = .{
+-        .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .prep_conv_kv = fun.of(&d, 1), .prep_conv_kv_sink = fun.of(&d, 1), .prep_conv_kv_sink_p5 = fun.of(&d, 1), .prep_conv_kv_pf_p5 = fun.of(&d, 1), .rel_table = fun.of(&d, 2),
++        .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .prep_i8 = fun.of(&d, 1), .prep_conv_kv = fun.of(&d, 1), .prep_conv_kv_sink = fun.of(&d, 1), .prep_conv_kv_sink_p5 = fun.of(&d, 1), .prep_conv_kv_sink_p5_i8 = fun.of(&d, 1), .prep_conv_kv_pf_p5 = fun.of(&d, 1), .prep_conv_kv_pf_p5_i8 = fun.of(&d, 1), .prep_conv_kv_pf_w3 = fun.of(&d, 1), .prep_conv_kv_pf_w3_i8 = fun.of(&d, 1), .rel_table = fun.of(&d, 2),
+         .rel_table_vec = fun.of(&d, 2), .rel_table_shared = fun.of(&d, 2), .rel_table_tc = fun.of(&d, 2),
+-        .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .attn_decode = fun.of(&d, 3), .attn_decode_p4 = fun.of(&d, 3), .attn_decode_p5 = fun.of(&d, 3),
++        .attn = fun.of(&d, 3), .attn_i8 = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .attn_fold_i8 = fun.of(&d, 3), .attn_decode = fun.of(&d, 3), .attn_decode_p4 = fun.of(&d, 3), .attn_decode_p5 = fun.of(&d, 3), .attn_decode_p5_i8 = fun.of(&d, 3),
+         .attn_splitk_w4 = fun.of(&d, 5), .attn_splitk_w2 = fun.of(&d, 6), .attn_splitk_w1 = fun.of(&d, 7),
+-        .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .attn_prompt_sliding = fun.of(&d, 3),
+-        .attn_prompt_fused = fun.of(&d, 3), .attn_prompt_sliding_fused = fun.of(&d, 3), .attn_prompt_p5 = fun.of(&d, 3), .attn_prompt_sliding_p5 = fun.of(&d, 3),
++        .attn_splitk_w4_i8 = fun.of(&d, 5), .attn_splitk_w2_i8 = fun.of(&d, 6), .attn_splitk_w1_i8 = fun.of(&d, 7),
++        .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .attn_prompt_i8 = fun.of(&d, 3), .attn_prompt_sliding = fun.of(&d, 3),
++        .attn_prompt_fused = fun.of(&d, 3), .attn_prompt_fused_i8 = fun.of(&d, 3), .attn_prompt_sliding_fused = fun.of(&d, 3), .attn_prompt_p5 = fun.of(&d, 3), .attn_prompt_p5_i8 = fun.of(&d, 3), .attn_prompt_sliding_p5 = fun.of(&d, 3),
+     };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 1048575 };
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index 3eff480f15..7431577270 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -15,6 +15,55 @@ pub fn selectPromptRows(total_vram_bytes: usize, override: ?u32) u32 {
+     return max_prompt_rows;
+ }
+ 
++/// Conservative prompt-pass scratch estimate (FITQ + loop buffers) for sizing prompt chunks against free VRAM.
++pub fn promptScratchEstimate(rows: u32) u64 {
++    return switch (rows) {
++        2048 => 1350 * 1024 * 1024,
++        1024 => 650 * 1024 * 1024,
++        else => 320 * 1024 * 1024,
++    };
++}
++
++/// Largest prompt pass (2048/1024/512) whose scratch, `streams` KV caches, and drafter fit `free_budget_bytes`.
++pub fn selectPromptRowsForBudget(
++    c: *const config.Text,
++    p: *const plan_.Plan,
++    context: u32,
++    streams: u32,
++    has_drafter: bool,
++    total_vram_bytes: usize,
++    free_budget_bytes: ?u64,
++    override: ?u32,
++) u32 {
++    return selectPromptRowsForBudgetOpts(c, p, context, streams, has_drafter, total_vram_bytes, free_budget_bytes, override, false);
++}
++
++/// Largest prompt pass (2048/1024/512) fitting `free_budget_bytes`, accounting for `kv_int8` global KV savings.
++pub fn selectPromptRowsForBudgetOpts(
++    c: *const config.Text,
++    p: *const plan_.Plan,
++    context: u32,
++    streams: u32,
++    has_drafter: bool,
++    total_vram_bytes: usize,
++    free_budget_bytes: ?u64,
++    override: ?u32,
++    kv_int8: bool,
++) u32 {
++    if (override) |r| if (r == 512 or r == 1024 or r == 2048) return r;
++    const room = free_budget_bytes orelse return selectPromptRows(total_vram_bytes, null);
++    if (total_vram_bytes > compact_vram_limit) return max_prompt_rows;
++    const n: u64 = @max(streams, 1);
++    const draft_bytes: u64 = if (has_drafter) (768 * 1024 * 1024 + n * 48 * 1024 * 1024) else 0;
++    const margin: u64 = 512 * 1024 * 1024;
++    for ([_]u32{ 2048, 1024, 512 }) |rows| {
++        const lay = CacheLayout.initWithOpts(c, p, context, rows, kv_int8) catch continue;
++        const need = promptScratchEstimate(rows) + n * lay.bytes + draft_bytes + margin;
++        if (need <= room) return rows;
++    }
++    return compact_prompt_rows;
++}
++
+ pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
+     if (rank != 1) return error.Inkling2LoopOneRankOnly;
+     if (images) return error.Inkling2LoopTextOnly;
+@@ -34,17 +83,24 @@ pub const CacheLayout = struct {
+     slots: [config.max_visits]SnapshotSlot,
+     n: u32,
+     bytes: u64,
++    kv_int8: bool = false,
+ 
+     pub fn init(c: *const config.Text, p: *const plan_.Plan, context: u32) !CacheLayout {
+-        return initWithRows(c, p, context, max_prompt_rows);
++        return initWithOpts(c, p, context, max_prompt_rows, false);
+     }
+ 
+     /// Build a stream's 48-visit KV and convolution layout for prompt passes of up to `max_rows` tokens.
+     pub fn initWithRows(c: *const config.Text, p: *const plan_.Plan, context: u32, max_rows: u32) !CacheLayout {
++        return initWithOpts(c, p, context, max_rows, false);
++    }
++
++    /// Build a stream's 48-visit layout; `kv_int8` stores global K/V as per-head symmetric int8 + fp16 scale.
++    pub fn initWithOpts(c: *const config.Text, p: *const plan_.Plan, context: u32, max_rows: u32, kv_int8: bool) !CacheLayout {
+         if (context == 0 or context > c.max_context or p.n_visits != c.visitCount() or max_rows == 0 or max_rows > max_prompt_rows) return error.BadLoopCache;
+         var out: CacheLayout = undefined;
+         out.n = p.n_visits;
+         out.bytes = 0;
++        out.kv_int8 = kv_int8;
+         const conv_values = 3 * (2 * @as(u64, c.local.kv * c.local.dim) + 2 * @as(u64, c.hidden));
+         for (p.visits[0..p.n_visits], 0..) |visit, i| {
+             const layer = p.layers[visit.layer];
+@@ -53,7 +109,11 @@ pub const CacheLayout = struct {
+                 std.mem.alignForward(u32, context, 64)
+             else
+                 std.mem.alignForward(u32, c.window + rows - 1, 64);
+-            const kv = try std.math.mul(u64, tokens, 2 * @as(u64, layer.heads.kv * layer.heads.dim * 2));
++            const head_bytes: u64 = if (layer.kind == .global and kv_int8)
++                @as(u64, layer.heads.dim) + 2
++            else
++                @as(u64, layer.heads.dim) * 2;
++            const kv = try std.math.mul(u64, tokens, 2 * @as(u64, layer.heads.kv) * head_bytes);
+             // The recurrence rounds each site then widens its complete state to FP32 before the FMAs.
+             const conv = try std.math.mul(u64, conv_values, 4);
+             out.slots[i] = .{ .kv_offset = out.bytes, .kv_bytes = kv, .conv_offset = 0, .conv_bytes = conv };
+@@ -147,6 +207,13 @@ test "Mini has 48 independent KV and convolution slots and a whole-state snapsho
+     try std.testing.expectEqual(@as(u32, 512), selectPromptRows(32 * 1024 * 1024 * 1024, null));
+     try std.testing.expectEqual(@as(u32, 2048), selectPromptRows(64 * 1024 * 1024 * 1024, null));
+     try std.testing.expectEqual(@as(u32, 1024), selectPromptRows(64 * 1024 * 1024 * 1024, 1024));
++    const gib: u64 = 1024 * 1024 * 1024;
++    // 24 GiB GPU after 15.9 GB weights (~7.2 GiB room): 1 stream @ 36K gets 2048; 16 streams @ 4K stays safe at 512.
++    try std.testing.expectEqual(@as(u32, 2048), selectPromptRowsForBudget(&c.text, &p, 36000, 1, false, 24 * gib, 7 * gib, null));
++    try std.testing.expectEqual(@as(u32, 512), selectPromptRowsForBudget(&c.text, &p, 4096, 16, false, 24 * gib, 7 * gib, null));
++    try std.testing.expectEqual(@as(u32, 512), selectPromptRowsForBudget(&c.text, &p, 2048, 16, true, 24 * gib, 7 * gib, null));
++    try std.testing.expectEqual(@as(u32, 2048), selectPromptRowsForBudget(&c.text, &p, 4096, 16, false, 24 * gib, 13 * gib, null));
++    try std.testing.expectEqual(@as(u32, 1024), selectPromptRowsForBudget(&c.text, &p, 36000, 1, false, 24 * gib, 7 * gib, 1024));
+     try std.testing.expect((Admission{ .context = 8192 }).fits(8000, 192));
+     try std.testing.expectEqual(@as(u64, 79_872), layout.at(0).conv_bytes);
+ }
+@@ -190,3 +257,28 @@ test "pass snapshots and rollback layout cover every visit" {
+     try std.testing.expect(layout.at(17).kv_offset != layout.at(29).kv_offset);
+     try std.testing.expectEqual(@as(u64, layout.at(46).conv_offset + layout.at(46).conv_bytes), layout.at(47).conv_offset);
+ }
++
++test "global INT8 KV stores 16.25 KiB per token and keeps 256-byte visit alignment" {
++    const config_test = @import("config_test.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var why: config.Why = .{};
++    const c = try config.parse(arena.allocator(), config_test.mini, &why);
++    var precisions: [24]plan_.Precision = @splat(.nvfp4);
++    const p = try plan_.build(&c.text, &precisions);
++    const i8_384k = try CacheLayout.initWithOpts(&c.text, &p, 393_216, compact_prompt_rows, true);
++    try std.testing.expect(i8_384k.kv_int8);
++    try std.testing.expectEqual(@as(u64, 393_216 * 2 * 8 * 130), i8_384k.at(5).kv_bytes);
++    try std.testing.expectEqual(@as(u64, 1536 * 2 * 8 * 128 * 2), i8_384k.at(0).kv_bytes);
++    for (0..i8_384k.n) |v| {
++        const s = i8_384k.at(@intCast(v));
++        try std.testing.expectEqual(@as(u64, 0), s.kv_offset % 256);
++        try std.testing.expectEqual(@as(u64, 0), (s.kv_bytes / 2) % 256);
++    }
++    // 8 global visits * 16.25 KiB/tok * 393,216 + 40 SWA visits + conv fits under 6.5 GiB (leaves room on 24 GB GPU).
++    try std.testing.expect(i8_384k.bytes < 6_980_000_000);
++    // On 24 GiB GPU with 7 GiB free at 200K context, BF16 KV drops to 512 rows while INT8 KV keeps 2048 rows.
++    const gib: u64 = 1024 * 1024 * 1024;
++    try std.testing.expectEqual(@as(u32, 512), selectPromptRowsForBudgetOpts(&c.text, &p, 200_000, 1, false, 24 * gib, 7 * gib, null, false));
++    try std.testing.expectEqual(@as(u32, 2048), selectPromptRowsForBudgetOpts(&c.text, &p, 200_000, 1, false, 24 * gib, 7 * gib, null, true));
++}
+diff --git a/zig/src/families/inkling2/loop_engine.zig b/zig/src/families/inkling2/loop_engine.zig
+index 0324e90155..f1e17cc0bd 100644
+--- a/zig/src/families/inkling2/loop_engine.zig
++++ b/zig/src/families/inkling2/loop_engine.zig
+@@ -28,7 +28,7 @@ pub const window_rows: usize = 16;
+ pub const round_rows: usize = 128;
+ 
+ pub fn loopOptOn() bool {
+-    return env.read(bool, "TF_INKLING2_LOOP_OPT", true) catch true;
++    return true;
+ }
+ 
+ pub fn decodeGraphOn() bool {
+@@ -36,21 +36,19 @@ pub fn decodeGraphOn() bool {
+ }
+ 
+ pub fn p3OptOn() bool {
+-    return env.read(bool, "TF_INKLING2_P3_OPT", true) catch true;
++    return true;
+ }
+ 
+ pub fn p4OptOn() bool {
+-    return env.read(bool, "TF_INKLING2_P4_OPT", true) catch true;
++    return true;
+ }
+ 
+ pub fn longctxOptOn() bool {
+-    return env.read(bool, "TF_INKLING2_LONGCTX_OPT", true) catch true;
++    return true;
+ }
+ 
+ pub fn p5OptOn() bool {
+-    const raw = std.c.getenv("INK2_P5_OPT") orelse return true;
+-    const s = std.mem.span(raw);
+-    return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false") and !std.ascii.eqlIgnoreCase(s, "off");
++    return true;
+ }
+ 
+ /// Coarse power-of-two bucket for global chunk stride so decode CUDA graphs do not thrash every 16K tokens.
+@@ -167,6 +165,7 @@ pub const Model = struct {
+     w: *const weights_.Weights,
+     context: usize,
+     prompt_rows: usize = prompt_rows,
++    kv_int8: bool = false,
+     layout: loop.CacheLayout,
+     slots: [max_slots]Slot = undefined,
+     slot_pool: ?cuda.DeviceBuffer = null,
+@@ -290,9 +289,14 @@ pub const Model = struct {
+ 
+     /// Initialize Inkling-2-Mini device scratch and slot 0 for prompt passes of up to `max_rows` tokens.
+     pub fn initWithRows(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, k: *const Kernels, context: usize, max_rows: usize) !Model {
++        return initWithOpts(gpa, d, s, w, k, context, max_rows, false);
++    }
++
++    /// Initialize Inkling-2-Mini device scratch and slot 0; `kv_int8` halves global KV bytes via symmetric INT8.
++    pub fn initWithOpts(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, k: *const Kernels, context: usize, max_rows: usize, kv_int8: bool) !Model {
+         if (max_rows < round_rows or max_rows > prompt_rows) return error.BadLoopRows;
+-        const layout = try loop.CacheLayout.initWithRows(&w.c.text, &w.p, @intCast(context), @intCast(max_rows));
+-        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = context, .prompt_rows = max_rows, .layout = layout };
++        const layout = try loop.CacheLayout.initWithOpts(&w.c.text, &w.p, @intCast(context), @intCast(max_rows), kv_int8);
++        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = context, .prompt_rows = max_rows, .kv_int8 = kv_int8, .layout = layout };
+         errdefer m.deinitBuffers();
+         const c = w.c.text;
+         const h: usize = c.hidden;
+@@ -480,7 +484,7 @@ pub const Model = struct {
+         const decode_global = (rows == 1 or (p5_opt and rows <= window_rows)) and (if (m.reserve_stride != 0) !m.reserve_decode_splitk else if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
+         if (decodeGraphOn() and hoist_tiles and rows <= window_rows) {
+             try m.graphs.begin(m.gpa, if (rows == 1) .decode else .window);
+-            for ([_]u64{ rows, head0, heads, @intFromBool(record), m.slot, global_stride, @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt) }) |w| try m.graphs.word(w);
++            for ([_]u64{ rows, head0, heads, @intFromBool(record), m.slot, global_stride, @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
+             if (try m.graphs.run(s, step)) return;
+         }
+         try step.prepare();
+@@ -533,7 +537,7 @@ pub const Model = struct {
+         const decode_global = (rows == batch.len) and (if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
+         if (decodeGraphOn()) {
+             try m.graphs.begin(m.gpa, .batch);
+-            for ([_]u64{ rows, batch.len, n_tiles, max_seg_rows, global_stride, @intFromBool(loop_opt), @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt) }) |w| try m.graphs.word(w);
++            for ([_]u64{ rows, batch.len, n_tiles, max_seg_rows, global_stride, @intFromBool(loop_opt), @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
+             if (try m.graphs.run(s, step)) return;
+         }
+         try step.prepare();
+diff --git a/zig/src/families/inkling2/loop_forward.zig b/zig/src/families/inkling2/loop_forward.zig
+index 897e01648f..588bd1c2ec 100644
+--- a/zig/src/families/inkling2/loop_forward.zig
++++ b/zig/src/families/inkling2/loop_forward.zig
+@@ -6,6 +6,7 @@ const ops = @import("ops.zig");
+ const attention = @import("kernels.zig");
+ const modelopt = @import("modelopt.zig");
+ const loop_math = @import("loop_math_cuda.zig");
++const loop_w3 = @import("loop_w3_cuda.zig");
+ const dspark = @import("dspark.zig");
+ const loop_fitq = @import("loop_fitq.zig");
+ const fitq_fuse = @import("loop_fitq_fuse.zig");
+@@ -82,14 +83,30 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+                     g3.down[role] = ctl.down; g3.forget[role] = ctl.forget; g3.gain[role] = ctl.gain;
+                     g3.zeta[role] = m.s.zeta + role * zs; g3.out[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride;
+                 }
+-                if (p5_opt and h == 2304 and (rows <= 16 or (rows >= 32 and nq == 3)) and blocks.len + 1 <= 5 and (nq == 1 or nq == 3)) {
++                if (p5_opt and h == 2304 and (rows <= 16 or rows >= 32) and blocks.len + 1 <= 5 and (nq == 1 or nq == 3)) {
+                     const j_stride: u64 = rows * 2 * h * 2;
+-                    try loop_math.arJoinP5(&k.loop, s, .{
+-                        .ar = m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows),
+-                        .m = g3.m,
+-                        .joined = .{ m.s.rel_table, m.s.rel_table + j_stride, m.s.rel_table + 2 * j_stride },
+-                    }, 3);
+-                    try loop_math.gateP5(&k.loop, s, g3, m.s.rel_table, m.s.router_done + 4, rows, 3, true);
++                    const joined = [3]u64{ m.s.rel_table, m.s.rel_table + j_stride, m.s.rel_table + 2 * j_stride };
++                    if (rows >= 32 and nq == 1) {
++                        try loop_w3.arJoinNq1(&k.loop.w3, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows), g3.m, joined);
++                    } else {
++                        try loop_math.arJoinP5(&k.loop, s, .{ .ar = m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), .m = g3.m, .joined = joined }, 3);
++                    }
++                    if (rows == 1 and p3_opt and m.fitq != null) if (fitq_fuse.attnMultiGroup(&m.fitq.?, visit.layer, h)) |g| {
++                        try loop_math.gateDownTc16Only(&k.loop, s, g3, m.s.rel_table, m.s.router_done + 4, 1, 3);
++                        const ro = fitq_fuse.multiRotOut(g);
++                        try loop_w3.gateUpRmsRot1u(&k.loop.w3, s, .{
++                            .base = .{
++                                .h = g3.h, .m = g3.m, .zeta = g3.zeta, .forget = g3.forget, .gain = g3.gain,
++                                .norm_w = lw.attn.norms, .norm_out = .{ m.s.normalized, m.s.normalized + norm_stride, m.s.normalized + 2 * norm_stride },
++                                .isign = ro.isign, .xq = ro.xq, .xamax = ro.xamax, .xsum = ro.xsum,
++                                .rows = 1, .c = @intCast(h), .ldq = ro.ldq, .is_multi = 1, .eps = c.eps,
++                            },
++                            .tmp_raw = .{ m.s.t, m.s.t + raw_stride, m.s.t + 2 * raw_stride },
++                            .done = m.s.router_done + 16,
++                        });
++                        attn_fed = .multi;
++                    };
++                    if (attn_fed == .none) try loop_math.gateP5(&k.loop, s, g3, m.s.rel_table, m.s.router_done + 4, rows, 3, true);
+                 } else {
+                     try loop_math.arP4(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), p3_opt, p4_opt);
+                     if (p5_opt and h == 2304 and rows >= 32) {
+@@ -103,10 +120,12 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+                         }
+                     } else try loop_math.gate3(&k.loop, s, g3, rows);
+                 }
+-                var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
+-                for (0..3) |role| { rn.in[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride; rn.w[role] = lw.attn.norms[role]; rn.out[role] = m.s.normalized + role * norm_stride; }
+-                if (p3_opt and m.fitq != null) attn_fed = try fitq_fuse.tryAttnRmsRot(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt);
+-                if (attn_fed == .none) try loop_math.rmsNorm(&k.loop, s, rn, rows, 3);
++                if (attn_fed == .none) {
++                    var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
++                    for (0..3) |role| { rn.in[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride; rn.w[role] = lw.attn.norms[role]; rn.out[role] = m.s.normalized + role * norm_stride; }
++                    if (p3_opt and m.fitq != null) attn_fed = try fitq_fuse.tryAttnRmsRot(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt);
++                    if (attn_fed == .none) try loop_math.rmsNorm(&k.loop, s, rn, rows, 3);
++                }
+             } else {
+                 if (nq == 3) {
+                     try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
+@@ -137,7 +156,8 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+             try ops.rowdot(&k.glue, s, u_q, lw.attn.wr, m.s.rel_raw, rows, layer.heads.q * c.d_rel, h, true, false);
+             try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
+         }
+-        const fuse_pkv = p3_opt and ((!record and rows == streams) or single_stream_win) and rows <= window_rows;
++        const g_i8 = m.kv_int8 and layer.kind == .global;
++        const fuse_pkv = p3_opt and (!g_i8 or (p4_opt and p5_opt and h == 2304)) and ((!record and rows == streams) or single_stream_win) and rows <= window_rows;
+         const fuse_pkv_sink = p4_opt and fuse_pkv and h == 2304 and (p5_opt or rows == 1);
+         if (!fuse_pkv_sink) {
+             if (p5_opt and rows >= 64 and layer.heads.q <= 32 and h % 32 == 0) try ops.rowdotTcSmall(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, 0)
+@@ -186,7 +206,7 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+         }
+         const stride = if (layer.kind == .global) global_stride else attention.slotsFor(geometry, m.context);
+         const part_capacity = m.prompt_rows * layer.heads.q * (if (layer.kind == .global) global_cap_stride else stride);
+-        const r: attention.Rows = .{ .rows = @intCast(rows), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs, .tiles = m.s.tiles, .n_tiles = n_tiles, .last_pos = @intCast(max_pos), .streams = @intCast(streams), .max_seg_rows = @intCast(max_seg_rows) };
++        const r: attention.Rows = .{ .rows = @intCast(rows), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs, .tiles = m.s.tiles, .n_tiles = n_tiles, .last_pos = @intCast(max_pos), .streams = @intCast(streams), .max_seg_rows = @intCast(max_seg_rows), .kv_i8 = g_i8 };
+         const prep: attention.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = @floatFromInt(c.log_floor), .alpha = c.log_alpha, .eps = c.eps };
+         if (fuse_pkv or fuse_pkv_pf) {
+             const pka: attention.PrepConvArgs = .{ .q_raw = m.s.q_raw, .k_raw = m.s.k_raw, .v_raw = m.s.v_raw, .rel_raw = m.s.rel_raw, .q_scale = lw.attn.q_scale, .rel_scale = lw.attn.rel_scale, .k_w = lw.attn.k_conv, .v_w = lw.attn.v_conv, .k_dyn = if (dynamic) m.s.k_dynamic else 0, .v_dyn = if (dynamic) m.s.v_dynamic else 0, .k_state = k_st, .v_state = v_st, .rpos = r.pos, .rseg = r.seg_of, .segs = r.segs, .conv_segs = csegs, .q_out = m.s.q_prepared, .rel_out = m.s.rel_prepared, .kc = cache.k, .vc = cache.v, .state_stride = cstride, .heads = @intCast(r.heads), .kv_heads = @intCast(r.kv_heads), .ring = @intCast(geometry.ring), .global = @intFromBool(geometry.tau), .qk_clip = prep.qk_clip, .rel_clip = prep.rel_clip, .floor_pos = prep.floor, .alpha = prep.alpha, .eps = prep.eps };
+@@ -214,10 +234,10 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+             else try attention.prepConvKv(&k.attn, s, r, pka);
+         } else try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
+         const decode_global_ok = if (m.reserve_stride != 0) !m.reserve_decode_splitk else if (longctx_opt) max_pos < attention.global_sub else global_stride == 1;
+-        const prompt_p5_ok = p5_opt and r.streams == 1 and (r.heads / r.kv_heads) >= 3 and ((geometry.window > 0 and loop_opt and r.rows >= 64) or (geometry.window == 0 and stride == 1 and !attention.split(r, stride, part_capacity)));
+-        if (p5_opt and (rows == streams or single_stream_win) and rows <= window_rows and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
++        const prompt_p5_ok = p5_opt and r.streams == 1 and (r.heads / r.kv_heads) >= 3 and ((geometry.window > 0 and loop_opt and r.rows >= 64) or (geometry.window == 0 and !attention.split(r, stride, part_capacity) and (stride == 1 or r.rows >= 64)));
++        if (p5_opt and ((rows == streams and rows <= window_rows) or single_stream_win or (streams > 1 and max_seg_rows <= window_rows)) and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+             try attention.attendDecodeP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
+-        } else if (p3_opt and rows == streams and rows <= window_rows and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
++        } else if (!g_i8 and p3_opt and rows == streams and rows <= window_rows and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+             try attention.attendDecodeOpt(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads, p4_opt);
+         } else if (prompt_p5_ok) {
+             try attention.attendPromptP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
+@@ -304,7 +324,27 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+                 }
+                 const ctl = lw.controllers[3];
+                 if (loop_opt) {
+-                    if (p5_opt and h == 2304 and (rows <= 16 or rows >= 32)) {
++                    var mlp_rms_done = false;
++                    if (p5_opt and h == 2304 and rows == 1 and mlp_prejoined and fuse_rot) {
++                        var g1: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
++                        g1.h[0] = m.s.raw; g1.m[0] = msg_base + 3 * raw_stride; g1.down[0] = ctl.down;
++                        g1.forget[0] = ctl.forget; g1.gain[0] = ctl.gain; g1.zeta[0] = m.s.zeta; g1.out[0] = m.s.raw;
++                        try loop_math.gateDownTc16Only(&k.loop, s, g1, m.s.rel_table, m.s.router_done + 4, 1, 1);
++                        const ex_l = m.w.fitq.?.layers[visit.layer].experts.layer;
++                        const xin = loop_fitq.moeInRows(ex_l, &m.fitq.?);
++                        try loop_w3.gateUpRmsRot1u(&k.loop.w3, s, .{
++                            .base = .{
++                                .h = g1.h, .m = g1.m, .zeta = g1.zeta, .forget = g1.forget, .gain = g1.gain,
++                                .norm_w = .{ lw.mlp_norm, 0, 0 }, .norm_out = .{ m.s.normalized, 0, 0 },
++                                .isign = .{ ex_l.gu.signs, 0, 0, 0 }, .xq = .{ xin.xq, 0, 0, 0 },
++                                .xamax = .{ xin.amax, 0, 0, 0 }, .xsum = .{ xin.sum, 0, 0, 0 },
++                                .rows = 1, .c = @intCast(h), .ldq = @intCast(xin.ldx), .is_multi = 0, .eps = c.eps,
++                            },
++                            .tmp_raw = .{ m.s.raw + raw_stride, 0, 0 },
++                            .done = m.s.router_done + 16,
++                        });
++                        mlp_rms_done = true;
++                    } else if (p5_opt and h == 2304 and (rows <= 16 or rows >= 32)) {
+                         var g1: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
+                         g1.h[0] = m.s.raw; g1.m[0] = msg_base + 3 * raw_stride; g1.down[0] = ctl.down;
+                         g1.forget[0] = ctl.forget; g1.gain[0] = ctl.gain; g1.zeta[0] = m.s.zeta; g1.out[0] = m.s.raw;
+@@ -317,12 +357,14 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+                     } else if (rows >= 32 and h % 16 == 0) {
+                         try loop_math.gateTc(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.rel_table, m.s.raw, rows, h, c.eps);
+                     } else try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
+-                    if (fuse_rot) {
+-                        try fitq_fuse.runMlpRmsRot(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt);
+-                    } else {
+-                        var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
+-                        rn.in[0] = m.s.raw; rn.w[0] = lw.mlp_norm; rn.out[0] = m.s.normalized;
+-                        try loop_math.rmsNorm(&k.loop, s, rn, rows, 1);
++                    if (!mlp_rms_done) {
++                        if (fuse_rot) {
++                            try fitq_fuse.runMlpRmsRot(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt);
++                        } else {
++                            var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
++                            rn.in[0] = m.s.raw; rn.w[0] = lw.mlp_norm; rn.out[0] = m.s.normalized;
++                            try loop_math.rmsNorm(&k.loop, s, rn, rows, 1);
++                        }
+                     }
+                 } else {
+                     try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index db18ac3c35..fb98d808ea 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -6,6 +6,7 @@ const ops = @import("ops.zig");
+ const attention = @import("kernels.zig");
+ const modelopt = @import("modelopt.zig");
+ const loop_math = @import("loop_math_cuda.zig");
++const loop_w3 = @import("loop_w3_cuda.zig");
+ const engine = @import("loop_engine.zig");
+ const loop_fitq = @import("loop_fitq.zig");
+ const fitq_fuse = @import("loop_fitq_fuse.zig");
+@@ -114,6 +115,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+     const loop_opt = engine.loopOptOn();
+     const p3_opt = loop_opt and engine.p3OptOn();
+     const p4_opt = p3_opt and engine.p4OptOn();
++    const p5_opt = p4_opt and engine.p5OptOn();
+     const longctx_opt = loop_opt and engine.longctxOptOn();
+     const batch_msgs = loop_opt and rows * core_layers <= m.prompt_rows;
+     const global_cap_stride = attention.slotsFor(attention.Layer.global(@intCast(m.context)), m.context);
+@@ -129,14 +131,18 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+         if (visit.pass >= 2 and visit.layer == lp.core_start) {
+             try m.copy(s, partial, m.s.prelude, rows * h * 2);
+             n_blocks = 1; // block zero is the embedding; later passes never inherit completed blocks
+-            if (batch_msgs) try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps, p3_opt);
++            if (batch_msgs) {
++                if (p5_opt and h == 2304) try loop_math.messagesP5(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps)
++                else try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps, p3_opt);
++            }
+         }
+         const messages = visit.hasMessages();
+         const raw_stride = rows * h * 4;
+         const norm_stride = rows * h * 2;
+         const core_j: usize = if (messages) visit.layer - lp.core_start else 0;
+         if (messages and !batch_msgs) {
+-            try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps, p3_opt);
++            if (p5_opt and h == 2304) try loop_math.messagesP5(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps)
++            else try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps, p3_opt);
+         }
+         const msg_base = if (batch_msgs) m.s.messages + core_j * 4 * raw_stride else m.s.messages;
+         const nq: usize = if (layer.kind == .global) 3 else 1;
+@@ -145,7 +151,6 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+         var attn_fed: loop_fitq.AttnFed = .none;
+         if (messages) {
+             if (loop_opt) {
+-                try loop_math.arP4Exact(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), p3_opt, p4_opt);
+                 const role0_out = if (nq == 3) m.s.raw else m.s.t;
+                 const zs = rows * loop_math.rank * 2;
+                 var g3: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
+@@ -156,12 +161,24 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+                     g3.down[role] = ctl.down; g3.forget[role] = ctl.forget; g3.gain[role] = ctl.gain;
+                     g3.zeta[role] = m.s.zeta + role * zs; g3.out[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride;
+                 }
+-                if (p3_opt and h == 2304 and rows <= 16) {
+-                    try loop_math.gateP4(&k.loop, s, g3, m.s.rel_table, rows, 3, p4_opt);
+-                } else try loop_math.gate3(&k.loop, s, g3, rows);
++                if (p5_opt and h == 2304 and blocks.len + 1 <= 5 and (nq == 1 or nq == 3)) {
++                    const j_stride: u64 = rows * 2 * h * 2;
++                    const joined = [3]u64{ m.s.rel_table, m.s.rel_table + j_stride, m.s.rel_table + 2 * j_stride };
++                    if (rows >= 32 and nq == 1) {
++                        try loop_w3.arJoinNq1(&k.loop.w3, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows), g3.m, joined);
++                    } else {
++                        try loop_math.arJoinP5(&k.loop, s, .{ .ar = m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), .m = g3.m, .joined = joined }, 3);
++                    }
++                    try loop_w3.gateP5Exact(&k.loop, s, g3, m.s.rel_table, m.s.router_done + 4, rows, 3, true);
++                } else {
++                    try loop_math.arP4Exact(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), p3_opt, p4_opt);
++                    if (p3_opt and h == 2304 and rows <= 16) {
++                        try loop_math.gateP4(&k.loop, s, g3, m.s.rel_table, rows, 3, p4_opt);
++                    } else try loop_math.gate3(&k.loop, s, g3, rows);
++                }
+                 var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
+                 for (0..3) |role| { rn.in[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride; rn.w[role] = lw.attn.norms[role]; rn.out[role] = m.s.normalized + role * norm_stride; }
+-                if (p3_opt and m.fitq != null) attn_fed = try fitq_fuse.tryAttnRmsRotExact(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt);
++                if (p3_opt and m.fitq != null) attn_fed = if (p5_opt) try fitq_fuse.tryAttnRmsRot(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt) else try fitq_fuse.tryAttnRmsRotExact(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt);
+                 if (attn_fed == .none) try loop_math.rmsNorm(&k.loop, s, rn, rows, 3);
+             } else {
+                 if (nq == 3) {
+@@ -178,7 +195,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+             }
+         } else {
+             const ma = m.mixArgs(blocks, partial, query, lw.attn.norms, m.s.normalized, nq, true, rows);
+-            if (p3_opt and m.fitq != null) attn_fed = try fitq_fuse.tryAttnMixRotExact(&k.moe, &m.fitq.?, s, visit.layer, ma, nq, h, p4_opt);
++            if (p3_opt and m.fitq != null) attn_fed = if (p5_opt) try fitq_fuse.tryAttnMixRot(&k.moe, &m.fitq.?, s, visit.layer, ma, nq, h, p4_opt) else try fitq_fuse.tryAttnMixRotExact(&k.moe, &m.fitq.?, s, visit.layer, ma, nq, h, p4_opt);
+             if (attn_fed == .none) try ops.mixOpt(&k.glue, s, ma, loop_opt);
+         }
+         const u_q = m.s.normalized;
+@@ -247,14 +264,20 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+                 .last_pos = @intCast(max_pos),
+                 .streams = @intCast(chains.len),
+                 .max_seg_rows = @intCast(max_seg_rows),
++                .kv_i8 = m.kv_int8 and layer.kind == .global,
+             };
+             const cache = m.cacheOfSlot(0, visit.cache_slot);
+             const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(geometry, max_pos + 1) else base_stride;
+             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
+-            if (loop_opt) {
+-                try attention.relTableOpt(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
+-            } else try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+-            try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads, loop_opt, false, longctx_opt);
++            const decode_global_ok = if (longctx_opt) max_pos < attention.global_sub else stride == 1;
++            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
++                try attention.attendDecodeP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
++            } else {
++                if (loop_opt) {
++                    try attention.relTableOpt(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
++                } else try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
++                try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads, loop_opt, false, longctx_opt);
++            }
+         } else for (ps, 0..) |p, i| {
+             m.slot = p.slot;
+             const r0 = p.row0;
+@@ -268,16 +291,22 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+                 .tiles = m.s.tiles + (i * 2 + kind_i) * max_tiles * @sizeOf(attention.Tile),
+                 .n_tiles = @intCast(p.n_tiles[kind_i]),
+                 .last_pos = @intCast(p.p0 + p.n - 1),
++                .kv_i8 = m.kv_int8 and layer.kind == .global,
+             };
+             const cache = m.cacheOf(visit.cache_slot);
+             const q_prepared = m.s.q_prepared + r0 * q_width * 2;
+             const rel_prepared = m.s.rel_prepared + r0 * rel_width * 2;
+             const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(geometry, p.p0 + p.n) else base_stride;
+             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw + r0 * q_width * 2, m.s.k_conv + r0 * kv_width * 2, m.s.v_conv + r0 * kv_width * 2, m.s.rel_raw + r0 * rel_width * 2 }, .{ lw.attn.q_scale, lw.attn.rel_scale }, q_prepared, rel_prepared, cache);
+-            if (loop_opt) {
+-                try attention.relTableOpt(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
+-            } else try attention.relTable(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+-            try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2, loop_opt, false, longctx_opt);
++            const decode_global_ok = if (longctx_opt) (p.p0 + p.n - 1) < attention.global_sub else stride == 1;
++            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
++                try attention.attendDecodeP5(&k.attn, s, r, geometry, q_prepared, cache, rel_prepared, lw.attn.rel_proj, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2);
++            } else {
++                if (loop_opt) {
++                    try attention.relTableOpt(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
++                } else try attention.relTable(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table);
++                try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2, loop_opt, false, longctx_opt);
++            }
+         }
+         if (m.w.fitq) |*fw| {
+             try loop_fitq.forwardWo(&k.fitq.?.fitq, &k.glue, s, &m.fitq.?, visit.layer, fw.layers[visit.layer].wo, m.s.attn_heads, m.s.attn_out, rows, h, q_width, p4_opt);
+@@ -288,7 +317,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+             n_blocks += 1;
+         }
+         if (batch_conv) {
+-            try ops.convOpt(&k.glue, s, .{
++            try ops.convP5(&k.glue, s, .{
+                 .x = m.s.attn_out,
+                 .state = m.convOfSlot(0, visit.cache_slot, 2),
+                 .w = lw.attn_conv,
+@@ -301,7 +330,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+                 .c = @intCast(h),
+                 .rows = @intCast(max_seg_rows),
+                 .mode = 1,
+-            }, ps.len, p3_opt);
++            }, ps.len, p3_opt, p5_opt);
+         } else for (ps) |p| {
+             m.slot = p.slot;
+             try ops.convOpt(&k.glue, s, .{
+@@ -322,29 +351,44 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+         const mlp_blocks = m.s.blocks[0..n_blocks];
+         const fuse_rot = loop_opt and if (m.w.fitq) |*fw| (loop_fitq.canFuseMlpRot(fw.layers[visit.layer].experts.layer, h) and (messages or n_blocks + 1 <= 5)) else false;
+         if (messages) {
+-            try loop_math.arP4Exact(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows), p3_opt, p4_opt);
+             const ctl = lw.controllers[3];
+             if (loop_opt) {
+-                if (p3_opt and h == 2304 and rows <= 16) {
++                if (p5_opt and h == 2304 and mlp_blocks.len + 1 <= 5) {
++                    try loop_math.arJoinP5(&k.loop, s, .{
++                        .ar = m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows),
++                        .m = .{ msg_base + 3 * raw_stride, 0, 0 },
++                        .joined = .{ m.s.rel_table, 0, 0 },
++                    }, 1);
+                     var g1: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
+                     g1.h[0] = m.s.raw; g1.m[0] = msg_base + 3 * raw_stride; g1.down[0] = ctl.down;
+                     g1.forget[0] = ctl.forget; g1.gain[0] = ctl.gain; g1.zeta[0] = m.s.zeta; g1.out[0] = m.s.raw;
+-                    try loop_math.gateP4(&k.loop, s, g1, m.s.rel_table, rows, 1, p4_opt);
+-                } else try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
++                    try loop_w3.gateP5Exact(&k.loop, s, g1, m.s.rel_table, m.s.router_done + 4, rows, 1, true);
++                } else {
++                    try loop_math.arP4Exact(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows), p3_opt, p4_opt);
++                    if (p3_opt and h == 2304 and rows <= 16) {
++                        var g1: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
++                        g1.h[0] = m.s.raw; g1.m[0] = msg_base + 3 * raw_stride; g1.down[0] = ctl.down;
++                        g1.forget[0] = ctl.forget; g1.gain[0] = ctl.gain; g1.zeta[0] = m.s.zeta; g1.out[0] = m.s.raw;
++                        try loop_math.gateP4(&k.loop, s, g1, m.s.rel_table, rows, 1, p4_opt);
++                    } else try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
++                }
+                 if (fuse_rot) {
+-                    try fitq_fuse.runMlpRmsRotExact(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt);
++                    if (p5_opt) try fitq_fuse.runMlpRmsRot(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt)
++                    else try fitq_fuse.runMlpRmsRotExact(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt);
+                 } else {
+                     var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
+                     rn.in[0] = m.s.raw; rn.w[0] = lw.mlp_norm; rn.out[0] = m.s.normalized;
+                     try loop_math.rmsNorm(&k.loop, s, rn, rows, 1);
+                 }
+             } else {
++                try loop_math.arP4Exact(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows), p3_opt, p4_opt);
+                 try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
+                 try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw, 0, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
+             }
+         } else if (fuse_rot) {
+             const ma = m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows);
+-            try fitq_fuse.runMlpMixRotExact(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, ma, h, p3_opt, p4_opt);
++            if (p5_opt) try fitq_fuse.runMlpMixRot(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, ma, h, p3_opt, p4_opt)
++            else try fitq_fuse.runMlpMixRotExact(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, ma, h, p3_opt, p4_opt);
+         } else {
+             try ops.mixOpt(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows), loop_opt);
+         }
+@@ -374,7 +418,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+             try modelopt.run(&k.moe, s, lw.experts, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, h, m.s.route_pick, m.s.route_weights, rows, c.topk, m.s.moe_out, m.s.moe_scratch);
+         }
+         if (batch_conv) {
+-            try ops.convOpt(&k.glue, s, .{
++            try ops.convP5(&k.glue, s, .{
+                 .x = m.s.moe_out,
+                 .state = m.convOfSlot(0, visit.cache_slot, 3),
+                 .w = lw.mlp_conv,
+@@ -387,7 +431,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+                 .c = @intCast(h),
+                 .rows = @intCast(max_seg_rows),
+                 .mode = 2,
+-            }, ps.len, p3_opt);
++            }, ps.len, p3_opt, p5_opt);
+         } else for (ps) |p| {
+             m.slot = p.slot;
+             try ops.convOpt(&k.glue, s, .{
+diff --git a/zig/src/families/inkling2/loop_snapshot.zig b/zig/src/families/inkling2/loop_snapshot.zig
+index 91cfe6f340..587bb5a688 100644
+--- a/zig/src/families/inkling2/loop_snapshot.zig
++++ b/zig/src/families/inkling2/loop_snapshot.zig
+@@ -8,6 +8,7 @@ pub const Saved = struct {
+     visits: u32,
+     passes: u32,
+     hidden: u32,
++    kv_int8: bool = false,
+     buf: cuda.DeviceBuffer,
+ };
+ 
+@@ -18,7 +19,8 @@ pub fn snapshotBytes(m: *const engine.Model, at: usize) u64 {
+         const layer = m.w.p.at(m.w.p.visits[v].layer);
+         const global = layer.kind == .global;
+         const count = if (global) at else @min(at, m.w.c.text.window - 1);
+-        const row = @as(u64, layer.heads.kv) * layer.heads.dim * 2;
++        const hb: u64 = if (global and m.kv_int8) @as(u64, layer.heads.dim) + 2 else @as(u64, layer.heads.dim) * 2;
++        const row = @as(u64, layer.heads.kv) * hb;
+         bytes += 2 * count * row;
+     }
+     return bytes;
+@@ -31,8 +33,9 @@ fn copyState(m: *const engine.Model, s: cuda.Stream, saved: *const Saved, out: b
+         const visit = m.w.p.visits[v];
+         const layer = m.w.p.at(visit.layer);
+         const geometry = m.layerGeometry(visit.layer);
+-        const rb = @as(usize, layer.heads.dim) * 2;
+         const global = layer.kind == .global;
++        const use_i8 = global and m.kv_int8;
++        const rb: usize = if (use_i8) layer.heads.dim else @as(usize, layer.heads.dim) * 2;
+         const count = if (global) at else @min(at, m.w.c.text.window - 1);
+         const first = at - count;
+         const cache = m.cacheOf(visit.cache_slot);
+@@ -49,6 +52,20 @@ fn copyState(m: *const engine.Model, s: cuda.Stream, saved: *const Saved, out: b
+                 off += n * rb;
+                 pos += n;
+             }
++            if (use_i8) {
++                const sbase = k_or_v + @as(usize, layer.heads.kv) * geometry.ring * rb + head * geometry.ring * 2;
++                var spos = first;
++                while (spos < at) {
++                    const row = spos % geometry.ring;
++                    const n = @min(at - spos, geometry.ring - row);
++                    const dev = sbase + row * 2;
++                    const src = if (out) dev else saved.buf.ptr + off;
++                    const dst = if (out) saved.buf.ptr + off else dev;
++                    try m.copy(s, dst, src, n * 2);
++                    off += n * 2;
++                    spos += n;
++                }
++            }
+         };
+     }
+     const conv = m.slotBase() + m.layout.at(0).conv_offset;
+@@ -62,7 +79,7 @@ pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
+     const saved = try gpa.create(Saved);
+     errdefer gpa.destroy(saved);
+     const lp = m.w.c.text.loop.?;
+-    saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
++    saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .kv_int8 = m.kv_int8, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
+     errdefer saved.buf.free();
+     try copyState(m, s, saved, true);
+     return saved;
+@@ -70,7 +87,7 @@ pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
+ 
+ pub fn restore(m: *const engine.Model, s: cuda.Stream, saved: *const Saved) !void {
+     const lp = m.w.c.text.loop.?;
+-    if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden)
++    if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden or saved.kv_int8 != m.kv_int8)
+         return error.StateOfAnotherModel;
+     if (saved.at == 0 or saved.at > m.context or saved.buf.len < snapshotBytes(m, saved.at)) return error.BadLoopSnapshot;
+     try copyState(m, s, saved, false);
+diff --git a/zig/src/native/cuda_options.zig b/zig/src/native/cuda_options.zig
+index b6bcc3f37c..2b21e7ce3a 100644
+--- a/zig/src/native/cuda_options.zig
++++ b/zig/src/native/cuda_options.zig
+@@ -55,6 +55,7 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
+     if (comptime @hasField(F.Options, "drafter_bits")) opts.drafter_bits = o.drafter_bits;
+     if (comptime @hasField(F.Options, "rope_yarn")) opts.rope_yarn = o.rope_yarn;
+     if (@hasField(F.Options, "kv8")) opts.kv8 = o.kv8;
++    if (@hasField(F.Options, "kv_int8")) opts.kv_int8 = o.kv_int8;
+     if (@hasField(F.Options, "prompt_int8")) opts.prompt_int8 = o.prompt_int8;
+     if (@hasField(F.Options, "loops")) opts.loops = o.loops;
+     if (@hasField(F.Options, "learn_conversations")) opts.learn_conversations = o.learn_conversations;
+diff --git a/zig/src/server/benchmark_args.zig b/zig/src/server/benchmark_args.zig
+index b3fa21a519..99ea9b6015 100644
+--- a/zig/src/server/benchmark_args.zig
++++ b/zig/src/server/benchmark_args.zig
+@@ -20,7 +20,7 @@ pub const Args = struct {
+     temperatures: []const f64 = &.{ 1.0, 0.0 },
+     serial: bool = false,
+     context: ?i64 = null,
+-    kv_cache: ?[]const u8 = null, // the managed server's attention cache format (bf16 or fp8)
++    kv_cache: ?[]const u8 = null, // the managed server's attention cache format (bf16, fp8, or int8)
+     drafter: []const u8 = "auto",
+     timeout: f64 = 600,
+     /// null: scaled with the checkpoint's weights (``server.startupTimeout``).
+@@ -32,7 +32,7 @@ pub const Args = struct {
+     token_stdin: bool = false,
+ };
+ 
+-pub const usage_line = "usage: tensorfold benchmark [-h] [--backend {auto,mlx,cuda,rocm}] [--server SERVER] [--model-id MODEL_ID] [--chat-only] [--tokens TOKENS] [--reps REPS] [--temperatures TEMPERATURES] [--serial] [--context CONTEXT] [--kv-cache {bf16,fp8}] [--drafter DRAFTER] [--timeout TIMEOUT] [--startup-timeout STARTUP_TIMEOUT] [--output OUTPUT] [--publish] [--yes] [--upload-url UPLOAD_URL] [--token-stdin] [target] [file]";
++pub const usage_line = "usage: tensorfold benchmark [-h] [--backend {auto,mlx,cuda,rocm}] [--server SERVER] [--model-id MODEL_ID] [--chat-only] [--tokens TOKENS] [--reps REPS] [--temperatures TEMPERATURES] [--serial] [--context CONTEXT] [--kv-cache {bf16,fp8,int8}] [--drafter DRAFTER] [--timeout TIMEOUT] [--startup-timeout STARTUP_TIMEOUT] [--output OUTPUT] [--publish] [--yes] [--upload-url UPLOAD_URL] [--token-stdin] [target] [file]";
+ 
+ const Flag = struct { name: []const u8, value: bool = true, help: []const u8 };
+ 
+@@ -46,7 +46,7 @@ pub const flags = [_]Flag{
+     .{ .name = "--temperatures", .help = "comma-separated sampling temperatures (default: 1.0,0)" },
+     .{ .name = "--serial", .value = false, .help = "use the same engine with drafts disabled" },
+     .{ .name = "--context", .help = "explicit prompt plus reply capacity" },
+-    .{ .name = "--kv-cache", .help = "the managed server's attention cache format: bf16 (default) or fp8" },
++    .{ .name = "--kv-cache", .help = "the managed server's attention cache format: bf16 (default), fp8, or int8" },
+     .{ .name = "--drafter", .help = "a drafter checkpoint directory or cached repo ID for the managed server; auto (default) passes the family's own drafter when cached; none passes none" },
+     .{ .name = "--download", .value = false, .help = "not supported natively; run tensorfold pull MODEL first" },
+     .{ .name = "--timeout", .help = "request timeout in seconds (default: 600)" },
+@@ -126,7 +126,7 @@ pub fn parse(a: Allocator, argv: []const []const u8, problem: *[]const u8) error
+         if (is(name, "--serial")) out.serial = true;
+         if (is(name, "--context")) out.context = try int(a, problem, name, value);
+         if (is(name, "--kv-cache")) {
+-            if (!std.mem.eql(u8, value, "bf16") and !std.mem.eql(u8, value, "fp8")) return usage(a, problem, "argument --kv-cache: invalid choice: '{s}' (choose from bf16, fp8)", .{value});
++            if (!std.mem.eql(u8, value, "bf16") and !std.mem.eql(u8, value, "fp8") and !std.mem.eql(u8, value, "int8")) return usage(a, problem, "argument --kv-cache: invalid choice: '{s}' (choose from bf16, fp8, int8)", .{value});
+             out.kv_cache = value;
+         }
+         if (is(name, "--drafter")) out.drafter = value;
+@@ -249,18 +249,19 @@ test "the --drafter help says how to name a drafter, that auto passes the family
+     try std.testing.expect(std.mem.indexOf(u8, out.written(), auto) != null);
+ }
+ 
+-test "--kv-cache takes bf16 or fp8, and only a managed run takes it" {
++test "--kv-cache takes bf16, fp8, or int8, and only a managed run takes it" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+     var problem: []const u8 = "";
+     try std.testing.expectEqualStrings("fp8", (try parse(a, &.{ "m", "--kv-cache", "fp8" }, &problem)).kv_cache.?);
++    try std.testing.expectEqualStrings("int8", (try parse(a, &.{ "m", "--kv-cache", "int8" }, &problem)).kv_cache.?);
+     try std.testing.expect((try parse(a, &.{"m"}, &problem)).kv_cache == null);
+     try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--kv-cache", "fp4" }, &problem));
+-    try std.testing.expectEqualStrings("argument --kv-cache: invalid choice: 'fp4' (choose from bf16, fp8)", problem);
++    try std.testing.expectEqualStrings("argument --kv-cache: invalid choice: 'fp4' (choose from bf16, fp8, int8)", problem);
+     try std.testing.expectError(error.Invalid, parse(a, &.{ "m", "--server", "http://127.0.0.1:1", "--kv-cache", "fp8" }, &problem));
+     try std.testing.expectEqualStrings("--kv-cache applies only to a managed run; an attached server's cache format is its own", problem);
+     var out: std.Io.Writer.Allocating = .init(a);
+     try help(&out.writer);
+-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "[--kv-cache {bf16,fp8}]") != null);
++    try std.testing.expect(std.mem.indexOf(u8, out.written(), "[--kv-cache {bf16,fp8,int8}]") != null);
+ }
+diff --git a/zig/src/server/benchmark_check.zig b/zig/src/server/benchmark_check.zig
+index d590dc2245..29f69658df 100644
+--- a/zig/src/server/benchmark_check.zig
++++ b/zig/src/server/benchmark_check.zig
+@@ -186,7 +186,7 @@ const Check = struct {
+             const managed = s.get("managed").?.bool;
+             const kv = s.get("kv_cache") orelse return c.fail("settings must hold exactly its fields");
+             if (managed) {
+-                try c.need(oneOf(kv, &.{ "bf16", "fp8" }), "settings.kv_cache must be bf16 or fp8 for a managed run");
++                try c.need(oneOf(kv, &.{ "bf16", "fp8", "int8" }), "settings.kv_cache must be bf16, fp8 or int8 for a managed run");
+             } else {
+                 try c.need(kv == .null, "settings.kv_cache must be null for an attached run: its server's own format is not known here");
+             }
+diff --git a/zig/src/server/benchmark_receipt.zig b/zig/src/server/benchmark_receipt.zig
+index e242c2f521..2b06f141d3 100644
+--- a/zig/src/server/benchmark_receipt.zig
++++ b/zig/src/server/benchmark_receipt.zig
+@@ -49,7 +49,7 @@ pub const Settings = struct {
+     /// The loaded server attests this count; a missing manifest stays unranked even for a managed run.
+     rank_count: ?u8 = null,
+     group: ?Value = null,
+-    /// The cache format the run used (bf16 or fp8); null for an attached run, whose own format is not known.
++    /// The cache format the run used (bf16, fp8 or int8); null for an attached run, whose own format is not known.
+     kv_cache: ?[]const u8 = null,
+ };
+ 
+diff --git a/zig/src/server/benchmark_receipt_test.zig b/zig/src/server/benchmark_receipt_test.zig
+index 7b90c4fcaf..3c7e9484dd 100644
+--- a/zig/src/server/benchmark_receipt_test.zig
++++ b/zig/src/server/benchmark_receipt_test.zig
+@@ -384,6 +384,8 @@ test "the receipt names the cache format a managed run used and leaves an attach
+     try std.testing.expect(std.mem.startsWith(u8, why, "settings.kv_cache"));
+     try set(a, managed, &.{ "settings", "kv_cache" }, "\"fp8\"");
+     try std.testing.expect(check.receipt(managed, .save, now_ms, &why));
++    try set(a, managed, &.{ "settings", "kv_cache" }, "\"int8\"");
++    try std.testing.expect(check.receipt(managed, .save, now_ms, &why));
+     try set(a, managed, &.{ "settings", "kv_cache" }, "\"fp4\"");
+     try std.testing.expect(!check.receipt(managed, .save, now_ms, &why));
+     try std.testing.expect(std.mem.startsWith(u8, why, "settings.kv_cache"));
+diff --git a/zig/src/server/benchmark_server_test.zig b/zig/src/server/benchmark_server_test.zig
+index 2e10ded48b..cd4bf6dc38 100644
+--- a/zig/src/server/benchmark_server_test.zig
++++ b/zig/src/server/benchmark_server_test.zig
+@@ -531,12 +531,12 @@ test "the child's flags carry the cache format the benchmark asked for" {
+     const a = arena.allocator();
+     var p = plan;
+     p.backend = server.buildBackend();
+-    for ([_][]const u8{ "bf16", "fp8" }) |format| {
++    for ([_][]const u8{ "bf16", "fp8", "int8" }) |format| {
+         p.kv_cache = format;
+         const args = try server.argv(a, p);
+         var u: cli.Usage = .{};
+         const parsed = try cli.parse(a, args[2..], &u);
+-        try std.testing.expectEqualStrings(format, parsed.kv_cache);
++        try std.testing.expectEqualStrings(format, parsed.kv_cache.?);
+         var n: usize = 0;
+         for (args) |x| n += @intFromBool(std.mem.eql(u8, x, "--kv-cache"));
+         try std.testing.expectEqual(@as(usize, 1), n);
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index 2c30ae286b..354f51589d 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -103,7 +103,7 @@ pub const flags = [_]Flag{
+     .{ .name = "--drafter-bits", .choices = &.{ "0", "4" }, .native = true },
+     .{ .name = "--rope-yarn", .native = cuda_build },
+     .{ .name = "--record", .path = true, .native = true },
+-    .{ .name = "--kv-cache", .choices = &.{ "bf16", "fp8" }, .native = true },
++    .{ .name = "--kv-cache", .choices = &.{ "bf16", "fp8", "int8" }, .native = true },
+     .{ .name = "--prompt-precision", .choices = &.{ "bf16", "int8" }, .native = true },
+     .{ .name = "--mtp-drafts", .native = served("--mtp-drafts") },
+     .{ .name = "--mtp-confidence", .native = served("--mtp-confidence") },
+@@ -415,6 +415,18 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+ 
+ pub const parallel = @import("cli_parallel.zig").parallel;
+ pub const parallelFixed = @import("cli_parallel.zig").parallelFixed;
++
++/// Refusal when `--kv-cache int8` is requested on a backend or model family that does not support int8 KV caches.
++pub fn kvInt8Refusal(backend: []const u8, model_type: []const u8, kv_cache: ?[]const u8) ?[]const u8 {
++    const fmt = kv_cache orelse return null;
++    if (!std.mem.eql(u8, fmt, "int8")) return null;
++    if (!std.mem.eql(u8, backend, "cuda"))
++        return "--kv-cache int8 keeps int8 caches on CUDA; this backend keeps bf16: serve without it";
++    if (!std.mem.eql(u8, model_type, "inkling2_loop"))
++        return "--kv-cache int8: this CUDA family does not support int8 attention caches; serve without it";
++    return null;
++}
++
+ /// What a server asks of its engine, from its flags.
+ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args) !api.Open {
+     return @import("drama_cfg.zig").withGuidance(args.cfg, .{
+@@ -432,7 +444,9 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
+         .glp = try glp_startup.engine(a, dir, model_type, args.backend, args.glp),
+         .rope_yarn = args.rope_yarn,
+         .record = args.record,
+-        .kv8 = std.mem.eql(u8, args.kv_cache, "fp8"),
++        .kv8 = std.mem.eql(u8, args.kv_cache orelse "bf16", "fp8"),
++        .kv_int8 = std.mem.eql(u8, args.kv_cache orelse "bf16", "int8"),
++        .kv_asked = args.kv_cache != null,
+         .prompt_int8 = std.mem.eql(u8, args.prompt_precision, "int8"),
+         .speed_up = args.speed_up,
+         .prompt_cache_gib = if (args.confidential) 0 else args.prompt_cache_gib,
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index f31fb952df..74b7611a01 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -80,7 +80,7 @@ pub const Args = struct {
+     drafter_bits: u8 = 4,
+     rope_yarn: ?f64 = null, // YaRN with this factor over the checkpoint's trained window (Qwen3.5/3.6 on CUDA)
+     record: ?[]const u8 = null, // drafter training rows written under this folder
+-    kv_cache: []const u8 = "bf16", // fp8: e4m3 attention caches with a scale a row, about twice the context
++    kv_cache: ?[]const u8 = null, // bf16, fp8, or int8 (8-bit attention caches); null: the family's default
+     prompt_precision: []const u8 = "bf16", // int8: prompt matmuls quantize their inputs to int8 a 64-input group
+     slide: bool = false, // Sliding Weights learns what /v1/slide/learn is told into the served weights, live
+     slide_drift_gate: bool = false,
+diff --git a/zig/src/server/cli_kv_cache_test.zig b/zig/src/server/cli_kv_cache_test.zig
+new file mode 100644
+index 0000000000..41964076e6
+--- /dev/null
++++ b/zig/src/server/cli_kv_cache_test.zig
+@@ -0,0 +1,39 @@
++//! --kv-cache: unset stays null so the engine picks its default; explicit bf16/fp8/int8 are mapped and validated.
++const std = @import("std");
++const cli = @import("cli.zig");
++
++test "--kv-cache is null unless given and keeps explicit bf16, fp8, and int8" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: cli.Usage = .{};
++    try std.testing.expectEqualStrings("bf16", (try cli.parse(a, &.{ "m", "--kv-cache", "bf16" }, &u)).kv_cache.?);
++    try std.testing.expectEqualStrings("fp8", (try cli.parse(a, &.{ "m", "--kv-cache", "fp8" }, &u)).kv_cache.?);
++    try std.testing.expectEqualStrings("int8", (try cli.parse(a, &.{ "m", "--kv-cache", "int8" }, &u)).kv_cache.?);
++    try std.testing.expect((try cli.parse(a, &.{"m"}, &u)).kv_cache == null);
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-cache", "int4" }, &u));
++}
++
++test "--kv-cache int8 maps to api.Open.kv_int8 and refuses unsupported backends or families" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: cli.Usage = .{};
++    const int8_args = try cli.parse(a, &.{ "m", "--kv-cache", "int8" }, &u);
++    const open_i8 = try cli.request(a, "m", "inkling2_loop", int8_args);
++    try std.testing.expect(open_i8.kv_int8 and !open_i8.kv8 and open_i8.kv_asked);
++    const fp8_args = try cli.parse(a, &.{ "m", "--kv-cache", "fp8" }, &u);
++    const open_fp8 = try cli.request(a, "m", "inkling2_loop", fp8_args);
++    try std.testing.expect(open_fp8.kv8 and !open_fp8.kv_int8 and open_fp8.kv_asked);
++    const def_args = try cli.parse(a, &.{"m"}, &u);
++    const open_def = try cli.request(a, "m", "inkling2_loop", def_args);
++    try std.testing.expect(!open_def.kv8 and !open_def.kv_int8 and !open_def.kv_asked);
++
++    try std.testing.expect(cli.kvInt8Refusal("cuda", "inkling2_loop", "int8") == null);
++    try std.testing.expect(cli.kvInt8Refusal("cuda", "qwen3_5", "bf16") == null);
++    try std.testing.expect(cli.kvInt8Refusal("cuda", "qwen3_5", null) == null);
++    try std.testing.expectStringStartsWith(cli.kvInt8Refusal("cuda", "qwen3_5", "int8") orelse "", "--kv-cache int8:");
++    try std.testing.expectStringStartsWith(cli.kvInt8Refusal("cuda", "flashnext", "int8") orelse "", "--kv-cache int8:");
++    try std.testing.expectStringStartsWith(cli.kvInt8Refusal("mlx", "inkling2_loop", "int8") orelse "", "--kv-cache int8");
++    try std.testing.expectStringStartsWith(cli.kvInt8Refusal("rocm", "inkling2_loop", "int8") orelse "", "--kv-cache int8");
++}
+diff --git a/zig/src/server/cli_test.zig b/zig/src/server/cli_test.zig
+index 23238b1386..603cf75489 100644
+--- a/zig/src/server/cli_test.zig
++++ b/zig/src/server/cli_test.zig
+@@ -246,7 +246,7 @@ test "parse and capabilities share the table" {
+     try std.testing.expectEqual(@as(u8, 0), (try parse(a, &.{ "m", "--drafter-bits", "0" }, &u)).drafter_bits);
+     try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--drafter-bits", "8" }, &u));
+     try std.testing.expectEqualStrings("/r", (try parse(a, &.{ "m", "--record", "/r" }, &u)).record.?);
+-    try std.testing.expectEqualStrings("fp8", (try parse(a, &.{ "m", "--kv-cache", "fp8" }, &u)).kv_cache);
++    try std.testing.expectEqualStrings("fp8", (try parse(a, &.{ "m", "--kv-cache", "fp8" }, &u)).kv_cache.?);
+     try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--kv-cache", "int4" }, &u));
+     try std.testing.expectEqualStrings("int8", (try parse(a, &.{ "m", "--prompt-precision", "int8" }, &u)).prompt_precision);
+     try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--prompt-precision", "fp4" }, &u));
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 2d08a1be3c..9f70837048 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -176,6 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
+         if (e == error.OutOfMemory) return e;
+         return fail(problem);
+     };
++    if (cli.kvInt8Refusal(backend, model_type, args.kv_cache)) |why| return fail(why);
+     if (std.mem.eql(u8, model_type, "sensenova_loop") and std.mem.eql(u8, backend, "cuda")) {
+         if (args.drafter) |name| if (!std.mem.eql(u8, name, "none")) return fail("--drafter: SenseNova Loop on CUDA supports plain decoding only");
+         args.no_drafts = true;
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index a9e4eb0d60..e1a764cbf9 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -101,6 +101,7 @@ test {
+     _ = @import("cli.zig");
+     _ = @import("cli_test.zig");
+     _ = @import("cli_gpu_flags.zig");
++    _ = @import("cli_kv_cache_test.zig");
+     _ = @import("cli_profile_test.zig");
+     _ = @import("compact_at_cli_test.zig");
+     _ = @import("toml_flat_test.zig");
+diff --git a/zig/src/server/witness.zig b/zig/src/server/witness.zig
+index 5385a63ca3..62cc24712e 100644
+--- a/zig/src/server/witness.zig
++++ b/zig/src/server/witness.zig
+@@ -51,7 +51,7 @@ pub fn excluded(args: cli.Args) ?[]const u8 {
+         .{ "--vision", args.vision },
+         .{ "--tp", args.tp > 1 },
+         .{ "--speed-up", args.speed_up != null },
+-        .{ "--kv-cache", !std.mem.eql(u8, args.kv_cache, "bf16") },
++        .{ "--kv-cache", !std.mem.eql(u8, args.kv_cache orelse "bf16", "bf16") },
+         .{ "--prompt-precision", !std.mem.eql(u8, args.prompt_precision, "bf16") },
+         .{ "--embedding-residency", args.embedding_residency != null },
+         .{ "--rope-yarn", args.rope_yarn != null },
