@@ -60,12 +60,13 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 | `Qwen3.8-Flash-Next-FITQ-3.90bpw-Morrowmake.fitq` | `114.090 GB` (`106.255 GiB`) | `57.52 GiB` total (`~28.8 GiB` / card) | `3.90 bpw` quantized main-model matrices · `3.94 bpw` all GPU weights · `5.15 bpw` total file (`51.2B`-param 8-bit n-gram table stays in host RAM) |
 | `Qwen3.8-Flash-Next-DFlash2-FITQ-6.00bpw-Morrowmake.fitq` | `611.7 MB` | `0.48 GiB` | Standalone `6.00 bpw` drafter (works across all FITQ quant sizes of `Qwen3.8-Flash-Next`) |
 
-- **Dynamic per-request KV ledger (`--tp 2 --vision`):** Uses `~38.2 GiB / card` for weights, runtime, vision tower, and DFlash2, leaving `22.34 GiB / card` for the dynamic per-request `BF16` KV pool (`~1.53M` total tokens across up to `16` concurrent requests).
+- **Dynamic per-request KV ledger (`--tp 2 --vision`):** Uses `~38.2 GiB / card` for weights, runtime, vision tower, and DFlash2, leaving `22.34–23.13 GiB / card` on `64 GB` cards (`~1.53M` total tokens across up to `16` concurrent requests) and automatically expanding to **`39.05 GiB / card`** (`+69%` KV capacity, zero config changes) on `80 GB` unlocked CMP 170HX / A100 cards.
 - **No-NCCL `--tp 2` vision (`VISION=1` default):** Rank 0 encodes images with the `int8row` vision tower and sends `BF16` visual embeddings to rank 1 over the TP link without NCCL.
 
 | Preset | Command | Notes |
 |---|---|---|
 | **Default (`--tp 2 --vision`, `16 × 256K`)** | `./start.sh` | Dynamic KV ledger, `8 GiB` prompt cache, DFlash2 |
+| **High-RAM concurrent long-context** | `PROMPT_CACHE_GIB=auto ./start.sh restart` | Scales host prompt cache from available RAM (`8–128 GiB`) to avoid evictions under concurrent `100K+` sessions |
 | **Cold-prefill benchmarking** | `PROMPT_CACHE_GIB=0 ./start.sh restart` | Disables host-RAM prompt-cache copies during prefill |
 | **Text-only (`VISION=0`)** | `VISION=0 ./start.sh restart` | Skips vision tower |
 | **Drafting OFF (`DRAFTS=0`)** | `DRAFTS=0 ./start.sh restart` | Passes `--no-drafts` |
@@ -118,6 +119,27 @@ Benchmarked on `2× CMP 170HX` (`64 GB` HBM2e each) power-capped at `180 W` TDP 
 - **Vision on `--tp 2` (`--vision`):** Verified on real PNG inputs without NCCL (`38.18 GiB` peak VRAM on rank 0 with DFlash2, `100%` bit-identical replies OFF vs DFlash2).
 - **Shutdown:** `10 / 10` clean `SIGTERM` exits (`rc=0`).
 
+<details>
+<summary><b>Community Measurements: FF-Unlocked CMP 170HX (<code>64 GiB</code> 8-FBP &amp; <code>80 GiB</code> 10-FBP, <code>122–128 SM</code>, PCIe Gen3×16 PIX, <code>180 W</code> &amp; <code>250 W</code>)</b></summary>
+
+Measured with `DFlash2` ON, `T=0`, `enable_thinking=false`, `400`-tok cap (`PROMPT_CACHE_GIB=0` for cold prefill) over single-switch PCIe Gen3×16 `PIX` direct P2P (`tp_mailbox.fatbin` verified byte-for-byte):
+- **`2× 64 GiB` (8-FBP):** `128 SM + 126 SM` (`254` live SMs, `23.13 GiB/card` auto KV ledger)
+- **`2× 80 GiB` (10-FBP):** `122 SM + 124 SM` (`246` live SMs, `39.05 GiB/card` auto KV ledger)
+
+| Workload | `2×64G` `180 W` | `2×64G` `250 W` | `2×80G` `180 W` | `2×80G` `250 W` |
+|---|---:|---:|---:|---:|
+| **Decode `1u`** · struct / code / prose (agg tok/s) | `465 / 403 / 255` | `499 / 415 / 257` | **`534 / 442 / 275`** | **`534 / 444 / 276`** |
+| **Decode `8u`** · struct / code / prose (agg tok/s) | `1,605 / 1,023 / 846` | `1,638 / 1,028 / 849` | `1,689 / 1,065 / 885` | **`1,729 / 1,105 / 901`** |
+| **Decode `16u`** · struct / code / prose (agg tok/s) | `2,019 / 1,381 / 1,175` | `2,065 / 1,382 / 1,190` | `2,110 / 1,415 / 1,228` | **`2,165 / 1,482 / 1,268`** |
+| **Cold prefill `1u`** · `4K → 128K` (tok/s) | `8,966 → 8,836` | `9,816 → 10,237` | `8,571 → 8,678` | **`9,992 → 10,519`** (`12.45 s` @ 128K) |
+| **Cold prefill `32K`** · `2u / 4u / 8u` (agg tok/s) | `9,245 / 9,067 / 9,340` | `11,000 / 10,946 / 10,930` | `9,119 / 9,106 / 9,114` | **`11,260 / 11,199 / 11,223`** |
+
+- **HBM2e FBP scaling:** `2× 80 GiB` (10-FBP, `+25%` HBM2e bandwidth) at `180 W` beats `2× 64 GiB` (8-FBP) at `250 W` on every decode concurrency while drawing `140 W` less.
+- **Mixed-SM TP2 note:** Pair cards with matched FBP counts and similar sustained `SM × clock` at your power cap, and keep `CUDA_DEVICE_ORDER=PCI_BUS_ID` (default in `start.sh`) so `GPU_IDS` matches `nvidia-smi`.
+- **Verification on `2× 64 GiB` (`180 W`):** `15 / 15` needle recall (`8K–200K` × `10/50/90%`), `2 / 2` `--tp 2 --vision` PNG checks, `T=0` determinism & streaming parity PASS, `0` invalid tool calls across `1,281` agent tool invocations.
+
+</details>
+
 ---
 
 ## Configuration & Environment Overrides
@@ -127,12 +149,13 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | Variable | Default | Purpose |
 |---|---|---|
 | `GPU_IDS` | `0,1` | Two comma-separated host GPU indices for `--tp 2` |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` | Passed into container so `GPU_IDS` matches `nvidia-smi` on mixed-SM unlocked rigs |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | Listen address and port |
 | `MASTER_PORT` | `29551` | Internal loopback TCP port for rank 0 ↔ rank 1 coordination |
 | `CONTEXT` / `PARALLEL` | `262144` / `16` | Window length and concurrent stream slots |
 | `DRAFTS` | `1` | `1` enables DFlash2 (`--drafter`), `0` passes `--no-drafts` |
 | `VISION` / `VISION_URLS` | `1` / `0` | Enable vision tower (`--vision`, `--vision-urls`) |
-| `PROMPT_CACHE_GIB` | `8` | Host-RAM prompt cache budget in GiB (`0` disables) |
+| `PROMPT_CACHE_GIB` | `8` | Host-RAM prompt cache budget in GiB (`0` disables, `auto` scales `8–128 GiB` from host RAM) |
 | `THINKING` / `REASONING_EFFORT` | `1` / *(unset)* | Thinking mode toggle and effort override |
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `1` | Per-GPU VRAM reserve in GiB |
 | `TENSORFOLD_API_KEY` | *(unset)* | Optional bearer token for the API (passed into container by name only) |

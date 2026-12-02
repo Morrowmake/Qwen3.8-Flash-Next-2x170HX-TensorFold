@@ -11,6 +11,7 @@
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
 #   ./start.sh                                 # --tp 2 --vision, 16 parallel, 256K window, DFlash2, 8 GiB prompt cache
 #   ./start.sh restart                         # stop, then start again (new args validated before stopping)
+#   PROMPT_CACHE_GIB=auto ./start.sh restart   # scale host prompt cache per rank from available RAM (8..64 GiB/rank)
 #   PROMPT_CACHE_GIB=0 ./start.sh restart      # cold-prefill benchmarking (zero host-RAM prompt-cache copies)
 #   VISION=0 ./start.sh restart                # text-only (skip vision tower)
 #   DRAFTS=0 ./start.sh restart                # disable drafting (--no-drafts)
@@ -18,10 +19,10 @@
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  CONTEXT, PARALLEL, MAX_TOKENS, KV_DTYPE (bf16), THINKING, REASONING_EFFORT, DRAFTS,
-#            VISION, VISION_URLS, PROMPT_CACHE_GIB, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT, MASTER_PORT
+#            VISION, VISION_URLS, PROMPT_CACHE_GIB (GiB | auto | 0), TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT, MASTER_PORT
 #   files    MODEL_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, SM, ZIG_CPU, ZIG_VERSION, CONTAINER_NAME
-#   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_PER_GPU_GIB, MEM_CHECK=0
+#   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, CUDA_DEVICE_ORDER, MEM_NEED_PER_GPU_GIB, MEM_CHECK=0
 #   engine   TENSORFOLD_*, TF_INKLING2_*, TF_FLASHNEXT_*, TF_FITQ_*, TF_QMMF_*, TF_REASONING_*,
 #            TF_TOOL_CALL_* pass into the container (TENSORFOLD_API_KEY by name only)
 set -euo pipefail
@@ -48,6 +49,21 @@ for v in THINKING DRAFTS VISION VISION_URLS; do [[ "${!v}" =~ ^[01]$ ]] || die "
 [[ "$KV_DTYPE" == bf16 ]] || die "KV_DTYPE must be bf16 for --tp 2 Qwen3.8-Flash-Next, not $KV_DTYPE"
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(none|minimal|low|medium|high|xhigh|max|0(\.[0-9]+)?)$ ]] ||
   die "REASONING_EFFORT is none, minimal, low, medium, high, xhigh, max or a number in [0, 0.99], not $REASONING_EFFORT"
+[[ -z "$PROMPT_CACHE_GIB" || "$PROMPT_CACHE_GIB" == auto || "$PROMPT_CACHE_GIB" =~ ^[0-9]+$ ]] ||
+  die "PROMPT_CACHE_GIB must be a whole number of GiB, 0, or auto, not $PROMPT_CACHE_GIB"
+if [[ "$PROMPT_CACHE_GIB" == auto ]]; then
+  # Reserve ~52 GiB for the host n-gram table + HOST_MEM_FLOOR_GIB + 16 GiB OS headroom.
+  # --prompt-cache-gib is per rank in TP=2, so allocate at most half the spare RAM across both ranks (8..64 GiB/rank).
+  _host_avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)
+  _spare_gb=$(( _host_avail_gb - 52 - HOST_MEM_FLOOR_GIB - 16 ))
+  if (( _spare_gb <= 32 )); then
+    PROMPT_CACHE_GIB=8
+  else
+    PROMPT_CACHE_GIB=$(( _spare_gb / (2 * TP) ))
+    (( PROMPT_CACHE_GIB > 64 )) && PROMPT_CACHE_GIB=64
+  fi
+  unset _host_avail_gb _spare_gb
+fi
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 
 SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS")
@@ -203,6 +219,7 @@ log "tf-tp2-serve $MODEL_MOUNT --name $SERVED_NAME --host $HOST --port $PORT ${S
 here_cmd=(docker run -d --name "$CONTAINER_NAME"
           --gpus "\"device=${GPU_IDS}\"" --ipc=host --network host
           --ulimit memlock=-1 --ulimit stack=67108864
+          -e "CUDA_DEVICE_ORDER=$CUDA_DEVICE_ORDER"
           -e "TF_TP=$TP" -e "TF_MASTER_PORT=$MASTER_PORT"
           ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${KEY_ARGS[@]+"${KEY_ARGS[@]}"}
           -v "$MODEL_DIR":"$MODEL_MOUNT":ro
@@ -276,7 +293,8 @@ else
   fail "the smoke test request failed; the server is still running"
 fi
 
-IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+[[ -n "$IP" ]] || IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
 printf '\n%s  ✔ %s is now LIVE! on port %s%s\n\n' "$G" "$SERVED" "$PORT" "$R"
 cat <<EOF
