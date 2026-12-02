@@ -11,7 +11,7 @@
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
 #   ./start.sh                                 # --tp 2 --vision, 16 parallel, 256K window, DFlash2, 8 GiB prompt cache
 #   ./start.sh restart                         # stop, then start again (new args validated before stopping)
-#   PROMPT_CACHE_GIB=auto ./start.sh restart   # scale host prompt cache from available RAM (8..128 GiB)
+#   PROMPT_CACHE_GIB=auto ./start.sh restart   # scale host prompt cache per rank from available RAM (8..64 GiB/rank)
 #   PROMPT_CACHE_GIB=0 ./start.sh restart      # cold-prefill benchmarking (zero host-RAM prompt-cache copies)
 #   VISION=0 ./start.sh restart                # text-only (skip vision tower)
 #   DRAFTS=0 ./start.sh restart                # disable drafting (--no-drafts)
@@ -52,14 +52,15 @@ for v in THINKING DRAFTS VISION VISION_URLS; do [[ "${!v}" =~ ^[01]$ ]] || die "
 [[ -z "$PROMPT_CACHE_GIB" || "$PROMPT_CACHE_GIB" == auto || "$PROMPT_CACHE_GIB" =~ ^[0-9]+$ ]] ||
   die "PROMPT_CACHE_GIB must be a whole number of GiB, 0, or auto, not $PROMPT_CACHE_GIB"
 if [[ "$PROMPT_CACHE_GIB" == auto ]]; then
-  # Reserve ~52 GiB for the host n-gram table + HOST_MEM_FLOOR_GIB + 16 GiB OS headroom; use half the remainder (8..128 GiB).
+  # Reserve ~52 GiB for the host n-gram table + HOST_MEM_FLOOR_GIB + 16 GiB OS headroom.
+  # --prompt-cache-gib is per rank in TP=2, so allocate at most half the spare RAM across both ranks (8..64 GiB/rank).
   _host_avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)
   _spare_gb=$(( _host_avail_gb - 52 - HOST_MEM_FLOOR_GIB - 16 ))
-  if (( _spare_gb <= 16 )); then
+  if (( _spare_gb <= 32 )); then
     PROMPT_CACHE_GIB=8
   else
-    PROMPT_CACHE_GIB=$(( _spare_gb / 2 ))
-    (( PROMPT_CACHE_GIB > 128 )) && PROMPT_CACHE_GIB=128
+    PROMPT_CACHE_GIB=$(( _spare_gb / (2 * TP) ))
+    (( PROMPT_CACHE_GIB > 64 )) && PROMPT_CACHE_GIB=64
   fi
   unset _host_avail_gb _spare_gb
 fi
