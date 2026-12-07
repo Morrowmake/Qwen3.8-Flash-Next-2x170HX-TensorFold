@@ -43,8 +43,9 @@ DRAFTER_MOUNT=/models/draft
 DRAFTER_FETCH="${DRAFTER_FETCH:-1}"
 drafts_label() { if [[ "$DRAFTS" == 1 ]]; then echo DFlash2; else echo off; fi; }
 
-# GPU selection and CUDA architecture (2x CMP 170HX / A100: GA100, sm_80, 2x 64 GB HBM2e).
+# GPU selection and CUDA architecture (2x CMP 170HX / A100: GA100, sm_80, 2x 64-80 GB HBM2e).
 GPU_IDS="${GPU_IDS:-0,1}"
+CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 TP="${TP:-2}"
 SM="${SM:-80}"
 GPU_LABEL="${GPU_LABEL:-2x CMP 170HX}"
